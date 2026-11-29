@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <cwctype>
 #include <fstream>
@@ -28,13 +29,14 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.7.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
 	const char* kSite = "https://bakkesplugins.com/maps";
 	const char* kCdn = "https://cdn.bakkesplugins.com/";
 	const int kPort = 7777;
+	const unsigned short kFindPort = 47778;   // hosts answer "who's hosting?" questions from the local network on this port
 	const int kTexturesMapId = 96;   // the workshop textures pack is posted on bakkesplugins as "map" 96
 	const char* kTexturesUrl = "https://videogamemods.com/vgm/rocketleague/mods/workshop-textures";
 	const char* kRadminUrl = "https://www.radmin-vpn.com/";
@@ -764,7 +766,8 @@ bool WorkshopMaps::InstallZip(const fs::path& zip, const std::string& folderName
 void WorkshopMaps::LoadMap(const MapEntry& map)
 {
 	MarkPlayed(map);
-	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted free roam is over
+	beaconOn_ = false;
+	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted game is over
 	if (freeplayMode_)
 	{
 		// Same game mode the real Free Play uses, so the ball and your own free play bindings come with it.
@@ -1194,44 +1197,236 @@ void WorkshopMaps::HostGame(const MapEntry& map)
 		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) +
 		"?NumPublicConnections=10?NumOpenPublicConnections=10?Lan?Listen";
 	const bool freeRoam = hostFreeRoam_;
-	gameWrapper->Execute([this, command, freeRoam](GameWrapper*) {
-		const int generation = ++freeRoamGen_;   // stops any free roam loop left over from an earlier game
+	const std::string mapId = map.id, mapName = map.name;
+	gameWrapper->Execute([this, command, freeRoam, mapId, mapName](GameWrapper*) {
+		const int generation = ++freeRoamGen_;   // stops the loop left over from an earlier hosted game
 		freeRoamMap_.clear();
+
+		// Let people on the same network find this game with one button instead of a code.
+		const auto clean = [](std::string s) {
+			std::string out;
+			for (unsigned char c : s) if (c >= 32 && c < 127 && c != '|') out += (char)c;
+			return out.substr(0, 60);
+		};
+		UnrealStringWrapper playerName = gameWrapper->GetPlayerName();
+		const std::string hostName = playerName.IsNull() ? std::string() : playerName.ToString();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			beaconReply_ = "WM2!|" + std::to_string(kPort) + "|" + clean(mapId) + "|" + clean(mapName) + "|" + clean(hostName);
+		}
+		beaconOn_ = true;
+		if (!beaconThread_.exchange(true)) std::thread([this]() { AnswerGameSearches(); }).detach();
+
 		gameWrapper->ExecuteUnrealCommand(command);
-		if (freeRoam) gameWrapper->SetTimeout([this, generation](GameWrapper*) { FreeRoamTick(generation, 0); }, 3.f);
+		gameWrapper->SetTimeout([this, generation, freeRoam](GameWrapper*) { HostTick(generation, 0, freeRoam); }, 3.f);
 	});
 	SetStatus("Hosting " + map.name + (freeRoam ? " in free roam." : ".") + " Send your friends the join code.");
 }
 
-// Free roam: while the hosted game is running, keep the clock off and everyone's boost full, so a group can
-// run rings and obstacle maps together without a match getting in the way. Runs twice a second on the host.
-void WorkshopMaps::FreeRoamTick(int generation, int waited)
+// Runs twice a second on the host for as long as the hosted game lasts. It notices when the game is over, so
+// the PC stops answering network searches, and with Free roam on it keeps the clock off and everyone's boost
+// full so a group can run rings and obstacle maps together without a match getting in the way.
+void WorkshopMaps::HostTick(int generation, int waited, bool freeRoam)
 {
-	if (generation != freeRoamGen_) return;
+	if (generation != freeRoamGen_) return;   // a newer game took over
 	ServerWrapper server = gameWrapper->GetGameEventAsServer();
 	const std::string map = gameWrapper->GetCurrentMap();
 	if (server.IsNull() || map.empty())
 	{
 		// Still loading. Give up after two minutes, or as soon as the game we were running is gone.
-		if (!freeRoamMap_.empty() || waited > 240) return;
+		if (!freeRoamMap_.empty() || waited > 240)
+		{
+			beaconOn_ = false;
+			return;
+		}
 	}
 	else
 	{
 		if (freeRoamMap_.empty()) freeRoamMap_ = map;
-		if (map != freeRoamMap_) return;   // the host moved on to another map, free roam is over
-		server.SetbUnlimitedTime(1);
-		ArrayWrapper<CarWrapper> cars = server.GetCars();
-		for (int i = 0; i < cars.Count(); ++i)
+		if (map != freeRoamMap_)
 		{
-			CarWrapper car = cars.Get(i);
-			if (car.IsNull()) continue;
-			BoostWrapper boost = car.GetBoostComponent();
-			if (boost.IsNull()) continue;
-			boost.SetBoostAmount(1.f);
-			boost.ClientGiveBoost(0.f);
+			beaconOn_ = false;   // the host moved on to another map, this game is over
+			return;
+		}
+		if (freeRoam)
+		{
+			server.SetbUnlimitedTime(1);
+			ArrayWrapper<CarWrapper> cars = server.GetCars();
+			for (int i = 0; i < cars.Count(); ++i)
+			{
+				CarWrapper car = cars.Get(i);
+				if (car.IsNull()) continue;
+				BoostWrapper boost = car.GetBoostComponent();
+				if (boost.IsNull()) continue;
+				boost.SetBoostAmount(1.f);
+				boost.ClientGiveBoost(0.f);
+			}
 		}
 	}
-	gameWrapper->SetTimeout([this, generation, waited](GameWrapper*) { FreeRoamTick(generation, waited + 1); }, 0.5f);
+	gameWrapper->SetTimeout([this, generation, waited, freeRoam](GameWrapper*) { HostTick(generation, waited + 1, freeRoam); }, 0.5f);
+}
+
+// Host side of "Find games on my network". While a game is being hosted, this waits for the question "WM2?"
+// from other PCs on the local network and answers with the port, map and host name. It runs on its own
+// thread and ends as soon as hosting does.
+void WorkshopMaps::AnswerGameSearches()
+{
+	WSADATA wsa;
+	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { beaconThread_ = false; return; }
+	SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (sock != INVALID_SOCKET)
+	{
+		BOOL yes = TRUE;
+		setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+		sockaddr_in me{};
+		me.sin_family = AF_INET;
+		me.sin_addr.s_addr = htonl(INADDR_ANY);
+		me.sin_port = htons(kFindPort);
+		if (bind(sock, reinterpret_cast<sockaddr*>(&me), sizeof(me)) == 0)
+		{
+			while (beaconOn_)
+			{
+				fd_set readable;
+				FD_ZERO(&readable);
+				FD_SET(sock, &readable);
+				timeval wait{ 0, 300 * 1000 };
+				if (select(0, &readable, nullptr, nullptr, &wait) <= 0) continue;
+				char buffer[64] = {};
+				sockaddr_in from{};
+				int fromSize = sizeof(from);
+				const int got = recvfrom(sock, buffer, sizeof(buffer) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
+				if (got != 4 || std::memcmp(buffer, "WM2?", 4) != 0) continue;
+				std::string reply;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					reply = beaconReply_;
+				}
+				sendto(sock, reply.c_str(), (int)reply.size(), 0, reinterpret_cast<sockaddr*>(&from), fromSize);
+			}
+		}
+		closesocket(sock);
+	}
+	WSACleanup();
+	beaconThread_ = false;
+}
+
+// Joiner side of "Find games on my network". Asks "WM2?" out of every network connection this PC has (home
+// router, Radmin and so on) and collects the answers for a second and a half.
+void WorkshopMaps::FindLocalGames()
+{
+	if (findState_.exchange(1) == 1) return;
+	std::thread([this]() {
+		std::vector<FoundGame> games;
+		WSADATA wsa;
+		if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0)
+		{
+			// One socket per connection, so the question really goes out of each one.
+			std::vector<in_addr> mine;
+			ULONG size = 16 * 1024;
+			std::vector<unsigned char> buffer(size);
+			const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+			ULONG result = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+			if (result == ERROR_BUFFER_OVERFLOW)
+			{
+				buffer.resize(size);
+				result = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+			}
+			if (result == NO_ERROR)
+				for (IP_ADAPTER_ADDRESSES* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next)
+				{
+					if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+					for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next)
+					{
+						sockaddr* sa = u->Address.lpSockaddr;
+						if (sa && sa->sa_family == AF_INET && mine.size() < 16) mine.push_back(reinterpret_cast<sockaddr_in*>(sa)->sin_addr);
+					}
+				}
+
+			std::vector<SOCKET> socks;
+			for (const in_addr& address : mine)
+			{
+				SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (sock == INVALID_SOCKET) continue;
+				BOOL yes = TRUE;
+				setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
+				sockaddr_in me{};
+				me.sin_family = AF_INET;
+				me.sin_addr = address;
+				me.sin_port = 0;
+				sockaddr_in everyone{};
+				everyone.sin_family = AF_INET;
+				everyone.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+				everyone.sin_port = htons(kFindPort);
+				if (bind(sock, reinterpret_cast<sockaddr*>(&me), sizeof(me)) != 0 ||
+					sendto(sock, "WM2?", 4, 0, reinterpret_cast<sockaddr*>(&everyone), sizeof(everyone)) != 4)
+				{
+					closesocket(sock);
+					continue;
+				}
+				socks.push_back(sock);
+			}
+
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+			while (!socks.empty() && std::chrono::steady_clock::now() < deadline && games.size() < 16)
+			{
+				fd_set readable;
+				FD_ZERO(&readable);
+				for (SOCKET sock : socks) FD_SET(sock, &readable);
+				timeval wait{ 0, 200 * 1000 };
+				if (select(0, &readable, nullptr, nullptr, &wait) <= 0) continue;
+				for (SOCKET sock : socks)
+				{
+					if (!FD_ISSET(sock, &readable)) continue;
+					char text[256] = {};
+					sockaddr_in from{};
+					int fromSize = sizeof(from);
+					const int got = recvfrom(sock, text, sizeof(text) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
+					if (got < 6 || std::memcmp(text, "WM2!|", 5) != 0) continue;
+
+					// Answer looks like: WM2!|port|map number|map name|host name. Nothing in it is trusted as-is.
+					std::vector<std::string> parts;
+					std::string piece;
+					for (int i = 5; i < got; ++i)
+					{
+						const unsigned char c = (unsigned char)text[i];
+						if (c == '|') { parts.push_back(piece); piece.clear(); }
+						else if (c >= 32 && c < 127 && piece.size() < 60) piece += (char)c;
+					}
+					parts.push_back(piece);
+					if (parts.size() < 4) continue;
+					const auto digits = [](const std::string& s) {
+						return !s.empty() && s.size() <= 9 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+					};
+					if (!digits(parts[0]) || std::stoi(parts[0]) < 1 || std::stoi(parts[0]) > 65535) continue;
+					char ip[64] = {};
+					if (!inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip))) continue;
+
+					FoundGame game;
+					game.address = std::string(ip) + ":" + parts[0];
+					game.mapId = digits(parts[1]) ? parts[1] : "";
+					game.mapName = parts[2].empty() ? "a workshop map" : parts[2];
+					game.host = parts[3].empty() ? "Someone" : parts[3];
+					bool seen = false;
+					for (const FoundGame& g : games) if (g.address == game.address) seen = true;
+					if (!seen) games.push_back(game);
+				}
+			}
+			for (SOCKET sock : socks) closesocket(sock);
+			WSACleanup();
+		}
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			foundGames_ = std::move(games);
+		}
+		findState_ = 2;
+	}).detach();
+}
+
+// The plugin is being turned off: stop answering network searches and give that thread a moment to finish.
+void WorkshopMaps::onUnload()
+{
+	beaconOn_ = false;
+	for (int i = 0; i < 20 && beaconThread_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 // Join code looks like "73.12.4.9:7777/298". The part after the slash is the map number so the map can be installed first.
@@ -1270,7 +1465,11 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw)
 		}
 	}
 	std::string command = "start " + code + "/?Lan?Password=";
-	gameWrapper->Execute([this, command](GameWrapper*) { gameWrapper->ExecuteUnrealCommand(command); });
+	beaconOn_ = false;   // joining someone else, so this PC isn't a host any more
+	gameWrapper->Execute([this, command](GameWrapper*) {
+		++freeRoamGen_;
+		gameWrapper->ExecuteUnrealCommand(command);
+	});
 	SetStatus("Joining " + code + "...");
 }
 
@@ -1923,6 +2122,35 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	// ================= Joining =================
 	if (friendsRole_ == 1)
 	{
+		// One-button way first: works in the same house, and over Radmin too.
+		SectionTitle("EASY WAY: FIND THE GAME");
+		const int finding = findState_;
+		if (finding == 1) ImGui::TextDisabled("Looking for games...");
+		else if (PrimaryButton("Find games on my network")) FindLocalGames();
+		ImGui::SameLine();
+		ImGui::TextDisabled("The host has to be in the map already.");
+		if (finding == 2)
+		{
+			std::vector<FoundGame> games;
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				games = foundGames_;
+			}
+			if (games.empty())
+				ImGui::TextWrapped("No games found. Make sure the host hit \"Host this map\" and is in the map, then try again. If it still finds nothing, use the code steps below.");
+			for (int i = 0; i < (int)games.size(); ++i)
+			{
+				ImGui::PushID(3000 + i);
+				if (PrimaryButton("Join")) JoinGame(games[i].address + (games[i].mapId.empty() ? "" : "/" + games[i].mapId));
+				ImGui::SameLine();
+				ImGui::Text("%s is hosting %s", games[i].host.c_str(), games[i].mapName.c_str());
+				ImGui::PopID();
+			}
+		}
+		if (busy) ImGui::ProgressBar(progress_.load(), ImVec2(-1, 0));
+		ImGui::Separator();
+		ImGui::TextDisabled("Or do it with a code:");
+
 		SectionTitle("STEP 1: GET ON THE SAME NETWORK AS THE HOST");
 		ImGui::TextWrapped("In the same house and on the same router as the host? You're already there. Skip to step 2.");
 		if (vlans.empty())
@@ -1948,7 +2176,6 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		if (PrimaryButton("Join") || enter) JoinGame(joinBuf_);
 		ImGui::TextWrapped("Wait until the host is in the map, then hit Join. If you don't have the map, the plugin installs it first, then you hit Join again. "
 			"If joining fails right after an install, restart Rocket League once and try again.");
-		if (busy) ImGui::ProgressBar(progress_.load(), ImVec2(-1, 0));
 		return;
 	}
 
@@ -2087,6 +2314,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		if (PrimaryButton("Host this map")) HostGame(maps[hostMap_]);
 		ImGui::SameLine();
 		ImGui::TextDisabled("You go first. Once you're in the map, your friends hit Join.");
+		ImGui::TextWrapped("Friends on your network (same house, or the same Radmin network) don't even need the code. They pick \"I'm joining\" and hit \"Find games on my network\".");
 	}
 }
 
