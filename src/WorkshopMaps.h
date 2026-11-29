@@ -94,7 +94,7 @@ private:
 	void TryOpenPort();
 	void SpawnBall();
 	void DrawBallRing(CanvasWrapper canvas);
-	void RingTest(int tick);
+	void FreeRoamTick(int generation, int waited);
 	std::filesystem::path StateFile();
 	void LoadState();
 	void SaveState();
@@ -123,13 +123,15 @@ private:
 	int hostMap_ = 0;
 	int hostMode_ = 0;
 	int hostPlayers_ = 8;
+	bool ringCompare_ = false;         // draw our ring in pink on normal arenas too, to line it up against the game's
+	bool hostFreeRoam_ = false;        // host with no clock and unlimited boost
+	int freeRoamGen_ = 0;              // bumped to stop an older free roam loop (game thread only)
+	std::string freeRoamMap_;          // the map free roam is running on
 	bool freeplayMode_ = false;
 	bool ballRing_ = true;
 	bool floorKnown_ = false;          // have we seen the car driving on a floor in this map yet
 	float floorZ_ = 0.f;               // height of the surface the car last drove on
 	std::string ringMap_;              // map the floor height belongs to
-	float ringTestHeight_ = 0.f;       // ball height being held by the ring test, 0 when it isn't running
-	bool ringTestRunning_ = false;
 	std::string browseFilter_;
 	int browseSort_ = 0;                              // 0 most downloaded, 1 newest, 2 name
 	std::string browseTag_;                           // empty = every type
@@ -161,6 +163,7 @@ private:
 	std::set<int> thumbFailed_;                                 // pictures that wouldn't download, so we don't keep retrying
 	std::vector<std::filesystem::path> textureDupes_;           // texture files that exist outside the main game folder
 	std::map<std::string, int> matchReady_;                     // map file -> 0 checking, 1 built for matches, 2 not
+	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
 	std::vector<std::pair<std::string, std::string>> vlans_;    // virtual LAN app name, this PC's address in it
 	std::string status_;
 	bool statusIsError_ = false;
