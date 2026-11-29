@@ -1512,7 +1512,7 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 	struct RingSize { float height, inner, outer; };
 	static const RingSize sizes[] = {
 		{   93.f, 0.847f, 0.903f }, {  200.f, 0.783f, 0.866f }, {  350.f, 0.686f, 0.798f }, { 500.f, 0.578f, 0.718f },
-		{  750.f, 0.349f, 0.553f }, { 1000.f, 0.000f, 0.280f }, { 1500.f, 0.000f, 0.250f } };
+		{  750.f, 0.349f, 0.553f }, { 1000.f, 0.000f, 0.250f }, { 1500.f, 0.000f, 0.190f } };
 	const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
 	float bandInner = sizes[count - 1].inner, bandOuter = sizes[count - 1].outer;
 	if (height <= sizes[0].height) { bandInner = sizes[0].inner; bandOuter = sizes[0].outer; }
@@ -1561,7 +1561,7 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 
 	// Inner band: four pieces with a straight slit between them, like a plus sign cut through the middle.
 	// High up the band closes into a small disc, and the slits make it look like a cross.
-	const float slit = 0.035f;   // half the width of a slit
+	const float slit = 0.05f;    // half the width of a slit
 	if (bandOuter <= slit * 1.6f) return;
 	const float outerTrim = std::asin(slit / bandOuter) / degrees;
 	const bool hollow = bandInner > slit * 1.6f;
