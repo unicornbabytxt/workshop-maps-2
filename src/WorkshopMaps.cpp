@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.3", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -707,7 +707,32 @@ void WorkshopMaps::DownloadZip(std::string id, std::string title, std::string ur
 		{
 			SetStatus("Unpacking " + folderName + "...");
 			if (InstallZip(zipPath, folderName, error))
-				std::ofstream(MapsDir() / SafeName(folderName) / "mapid.txt") << id;
+			{
+				const fs::path fresh = MapsDir() / SafeName(folderName);
+				std::ofstream(fresh / "mapid.txt") << id;
+
+				// This was a reinstall over an old copy: move the old one to the backup folder so only the fresh
+				// one is left, and remember the pair so its favorite star can follow it.
+				fs::path old;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					if (replaceId_ == id) old = replaceOld_;
+				}
+				if (!old.empty())
+				{
+					const fs::path root = MapsDir();
+					const fs::path oldFolder = old.parent_path();
+					const bool sameFolder = oldFolder == fresh;
+					if (!sameFolder && fs::exists(old, ec))
+						MoveToBackup(oldFolder != root && oldFolder.parent_path() == root ? oldFolder : old);
+					std::lock_guard<std::mutex> lock(mutex_);
+					replaced_.push_back({ old.string(), fresh });
+				}
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (replaceId_ == id) { replaceId_.clear(); replaceOld_.clear(); }
 		}
 		fs::remove(zipPath, ec);
 		busy_ = false;
@@ -833,6 +858,36 @@ void WorkshopMaps::CheckForUpdate(bool manual)
 		latestBuild_ = build;
 		updateCheck_ = 2;
 	});
+}
+
+// Finds an installed map in the Browse list by its name. Returns the map number, or 0 when it isn't there.
+// "label" comes back as "Name by Author" so the player can see what it matched before trusting it.
+int WorkshopMaps::MatchCatalog(const std::string& mapName, std::string& label)
+{
+	const std::string key = NameKey(mapName);
+	if (key.size() < 4) return 0;
+	for (const CatalogName& c : catalogIndex_)
+		if (c.key == key) { label = c.label; return c.id; }   // the list is most-downloaded first, so that copy wins a tie
+	if (key.size() < 10) return 0;
+	// No exact match: accept a name that only differs by extra words on the end, as long as just one map fits.
+	const CatalogName* only = nullptr;
+	for (const CatalogName& c : catalogIndex_)
+	{
+		if (c.key.size() < 10) continue;
+		if (c.key.rfind(key, 0) != 0 && key.rfind(c.key, 0) != 0) continue;
+		if (only) return 0;
+		only = &c;
+	}
+	if (!only) return 0;
+	label = only->label;
+	return only->id;
+}
+
+// Lines a map up to be downloaded fresh through the plugin, replacing the copy that's there now.
+void WorkshopMaps::QueueReinstall(const std::string& id, const fs::path& oldFile)
+{
+	for (const auto& queued : reinstallQueue_) if (queued.second == oldFile) return;
+	reinstallQueue_.push_back({ id, oldFile });
 }
 
 // Loads the Browse tab's map list. Shows the copy saved last time right away, then grabs the newest one.
@@ -2384,10 +2439,23 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		}
 		if (maps[hostMap_].id.empty())
 		{
+			std::string matched;
+			const int matchedId = MatchCatalog(maps[hostMap_].name, matched);
 			ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-			ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin, so your friends' plugin can't download it for them. "
-				"They need this same map installed first. Maps from the Browse tab don't have this problem.");
+			if (matchedId > 0)
+				ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin, so your friends' plugin can't download it for them. "
+					"Reinstall it through the plugin once and it downloads for them automatically from then on.");
+			else
+				ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin and it isn't on bakkesplugins under this name, "
+					"so your friends' plugin can't download it for them. They need the same map file from you first.");
 			ImGui::PopStyleColor();
+			if (matchedId > 0)
+			{
+				if (!reinstallQueue_.empty() || busy) ImGui::TextDisabled("Reinstalling...");
+				else if (PrimaryButton("Reinstall it through the plugin")) QueueReinstall(std::to_string(matchedId), maps[hostMap_].file);
+				ImGui::SameLine();
+				ImGui::TextDisabled("Matched to: %s", matched.c_str());
+			}
 		}
 		ImGui::TextWrapped("Text it or Discord it to them. They open this tab, pick \"I'm joining\" and paste it there. "
 			"\"Copy invite\" is the same code plus setup steps, for friends who don't have the plugin yet.");
@@ -2484,6 +2552,63 @@ void WorkshopMaps::RenderBody()
 		statusIsError = statusIsError_;
 	}
 	const bool busy = busy_;
+
+	// Names from the Browse list, so installed maps can be recognised and reinstalled through the plugin.
+	LoadCatalog(false);
+	if (catalogVersion_ != catalogIndexSeen_)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		catalogIndexSeen_ = catalogVersion_;
+		catalogIndex_.clear();
+		for (const CatalogEntry& e : catalog_)
+			if (e.id != kTexturesMapId)
+				catalogIndex_.push_back({ NameKey(e.name), e.id, e.name + (e.author.empty() ? "" : " by " + e.author) });
+	}
+	// A reinstall just finished: move the favorite star and "last played" from the old copy to the fresh one.
+	{
+		std::vector<std::pair<std::string, fs::path>> done;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			done.swap(replaced_);
+		}
+		bool changed = false;
+		for (const auto& pair : done)
+			for (const MapEntry& m : maps)
+			{
+				if (m.file.parent_path() != pair.second || m.file.string() == pair.first) continue;
+				if (favorites_.erase(pair.first)) { favorites_.insert(m.file.string()); changed = true; }
+				if (auto played = lastPlayed_.find(pair.first); played != lastPlayed_.end())
+				{
+					lastPlayed_[m.file.string()] = played->second;
+					lastPlayed_.erase(pair.first);
+					changed = true;
+				}
+				break;
+			}
+		if (changed) SaveState();
+	}
+	// Reinstalls run one at a time.
+	if (!busy && !busy_ && !reinstallQueue_.empty())
+	{
+		const auto next = reinstallQueue_.front();
+		reinstallQueue_.erase(reinstallQueue_.begin());
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			replaceId_ = next.first;
+			replaceOld_ = next.second;
+		}
+		replaceArmed_ = true;
+		InstallFromInput(next.first);
+	}
+	else if (replaceArmed_ && !busy && !busy_ && reinstallQueue_.empty())
+	{
+		// Nothing is installing any more, so forget the old copy. A later normal install must not replace anything.
+		std::lock_guard<std::mutex> lock(mutex_);
+		replaceId_.clear();
+		replaceOld_.clear();
+		replaceArmed_ = false;
+	}
+
 	std::stable_sort(maps.begin(), maps.end(), [this](const MapEntry& a, const MapEntry& b) {
 		const std::string ka = a.file.string(), kb = b.file.string();
 		const bool fa = favorites_.count(ka) > 0, fb = favorites_.count(kb) > 0;
@@ -2624,6 +2749,45 @@ void WorkshopMaps::RenderBody()
 		}
 	}
 
+	// Maps that didn't come through the plugin have no map number, so a friend's plugin can't fetch them.
+	// Work out which of those are in the Browse list and can be swapped for a fresh copy.
+	std::vector<int> matchId(maps.size(), 0);
+	std::vector<std::string> matchLabel(maps.size());
+	int unlinked = 0, fixable = 0;
+	for (int i = 0; i < (int)maps.size(); ++i)
+	{
+		if (!maps[i].id.empty()) continue;
+		++unlinked;
+		matchId[i] = MatchCatalog(maps[i].name, matchLabel[i]);
+		if (matchId[i] > 0) ++fixable;
+	}
+	if (!reinstallQueue_.empty())
+	{
+		ImGui::TextColored(kAccent, "Reinstalling maps through the plugin. %d left after this one.", (int)reinstallQueue_.size());
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Stop after this one")) reinstallQueue_.clear();
+	}
+	else if (unlinked > 0)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		ImGui::TextWrapped("%d of your maps weren't installed through the plugin. When you host one of those, your friends' plugins can't download it for them.", unlinked);
+		ImGui::PopStyleColor();
+		if (fixable > 0)
+		{
+			const std::string label = "Reinstall " + std::to_string(fixable) + (fixable == 1 ? " map" : " maps") + " through the plugin";
+			if (ImGui::Button(label.c_str()) && !busy)
+				for (int i = 0; i < (int)maps.size(); ++i)
+					if (matchId[i] > 0) QueueReinstall(std::to_string(matchId[i]), maps[i].file);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Downloads a fresh copy of each one from bakkesplugins and moves your old copy to the backup folder.\nDo this from the main menu, not while you're in one of those maps.");
+		}
+		if (unlinked > fixable)
+		{
+			if (fixable > 0) ImGui::SameLine();
+			ImGui::TextDisabled("%d couldn't be found on bakkesplugins by name.", unlinked - fixable);
+		}
+	}
+
 	const std::string filter = Lower(filterBuf_);
 	if (ToggleButton("Free play mode", freeplayMode_))
 	{
@@ -2675,6 +2839,21 @@ void WorkshopMaps::RenderBody()
 		}
 		const std::string key = map.file.string();
 		const bool favorite = favorites_.count(key) > 0;
+
+		// Fresh copy from bakkesplugins, replacing this one. Works when the map has a number or its name is in the Browse list.
+		const std::string reinstallId = !map.id.empty() ? map.id : (matchId[i] > 0 ? std::to_string(matchId[i]) : std::string());
+		if (!reinstallId.empty())
+		{
+			ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 275);
+			if (ImGui::SmallButton("Reinstall") && !busy) QueueReinstall(reinstallId, map.file);
+			if (ImGui::IsItemHovered())
+			{
+				if (map.id.empty())
+					ImGui::SetTooltip("Download a fresh copy through the plugin and replace this one.\nMatched to: %s (map %s)\nAfter this, friends' plugins can get the map by themselves.", matchLabel[i].c_str(), reinstallId.c_str());
+				else
+					ImGui::SetTooltip("Download a fresh copy of map %s and replace this one.", reinstallId.c_str());
+			}
+		}
 		ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 195);
 		if (favorite) ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
 		const bool toggled = ImGui::SmallButton(favorite ? "Favorited" : "Favorite");

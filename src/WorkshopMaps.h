@@ -40,6 +40,14 @@ struct CatalogEntry
 	std::string search;             // lowercase text the search box looks through
 };
 
+// A Browse list map boiled down to what's needed to recognise an installed map by its name.
+struct CatalogName
+{
+	std::string key;     // letters and numbers of the name, lowercase
+	int id = 0;          // bakkesplugins map number
+	std::string label;   // "Name by Author", for showing what it matched
+};
+
 // A hosted game found on the local network by the "Find games on my network" button.
 struct FoundGame
 {
@@ -115,6 +123,8 @@ private:
 	void RenderBody();
 	void RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy);
 	void LoadCatalog(bool force);
+	int MatchCatalog(const std::string& mapName, std::string& label);
+	void QueueReinstall(const std::string& id, const std::filesystem::path& oldFile);
 	std::shared_ptr<ImageWrapper> GetThumb(const CatalogEntry& entry, bool mayDownload);
 	void CheckForUpdate(bool manual = false);
 	void InstallUpdate();
@@ -153,6 +163,10 @@ private:
 	std::atomic<int> thumbDownloading_{ 0 };          // map number whose picture is downloading, 0 if none
 	int hoverId_ = 0;                                 // map the mouse is resting on in Browse
 	double hoverSince_ = 0;
+	std::vector<CatalogName> catalogIndex_;           // names from the Browse list, for matching installed maps (UI thread only)
+	int catalogIndexSeen_ = -1;
+	bool replaceArmed_ = false;                       // a reinstall has been started and its old copy is still on record
+	std::vector<std::pair<std::string, std::filesystem::path>> reinstallQueue_;   // map number, old copy to replace (UI thread only)
 	std::vector<CatalogEntry> catalogView_;           // the list as the window shows it (UI thread only)
 	std::vector<std::pair<std::string, int>> catalogTags_;   // map type, how many maps have it
 	int catalogSeen_ = -1;
@@ -179,6 +193,9 @@ private:
 	std::set<int> thumbFailed_;                                 // pictures that wouldn't download, so we don't keep retrying
 	std::vector<std::filesystem::path> textureDupes_;           // texture files that exist outside the main game folder
 	std::map<std::string, int> matchReady_;                     // map file -> 0 checking, 1 built for matches, 2 not
+	std::string replaceId_;                                     // map number being reinstalled over an old copy
+	std::filesystem::path replaceOld_;                          // that old copy
+	std::vector<std::pair<std::string, std::filesystem::path>> replaced_;   // old map file, folder of the fresh copy
 	std::string beaconReply_;                                   // what a hosting PC answers when someone searches the network
 	std::vector<FoundGame> foundGames_;                         // games the last network search turned up
 	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
