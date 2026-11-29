@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.1", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.2", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -2223,7 +2223,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::TextWrapped("In the same house and on the same router as the host? You're already there. Skip to step 2.");
 		if (vlans.empty())
 		{
-			ImGui::TextWrapped("Install the free Radmin VPN app and join the host's network in it. The host gives you the network name and password. "
+			ImGui::TextWrapped("Install the free Radmin VPN app, hit Join Network in it, and type the network name and password the host sent you. "
 				"Skip this step if the host opened their router instead.");
 			if (ImGui::Button("Get Radmin VPN (opens browser)"))
 				ShellExecuteA(nullptr, "open", kRadminUrl, nullptr, nullptr, SW_SHOWNORMAL);
@@ -2233,7 +2233,8 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		else
 		{
 			ImGui::TextColored(kGood, "%s is running on this PC.", vlans[0].first.c_str());
-			ImGui::TextWrapped("Make sure you joined the host's network inside that app.");
+			ImGui::TextWrapped("In the Radmin VPN window, hit Join Network and type the network name and password the host sent you. "
+				"You're in when the host shows up in your Radmin list.");
 		}
 
 		SectionTitle("STEP 2: PASTE THE CODE THE HOST SENT YOU");
@@ -2280,7 +2281,12 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 			}
 			ImGui::PopID();
 		}
-		ImGui::TextWrapped("Your friends join your network inside that app. Nobody touches a router. You don't type this address anywhere, it's already in your code below.");
+		ImGui::TextWrapped("For friends in other houses, do this once in the Radmin VPN window:");
+		ImGui::BulletText("You: hit Create Network and make up a network name and a password.");
+		ImGui::BulletText("Send your friends that name and password.");
+		ImGui::BulletText("Each friend: installs Radmin VPN, hits Join Network, types them in.");
+		ImGui::TextWrapped("When a friend shows up in your Radmin list, they can reach you. Nobody touches a router. "
+			"You don't type this address anywhere, it's already in your code below.");
 	}
 	if (!localIp.empty())
 	{
@@ -2360,6 +2366,13 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 				+ code;
 			ImGui::SetClipboardText(invite.c_str());
 			SetStatus("Invite copied. Paste it to your friend.");
+		}
+		if (maps[hostMap_].id.empty())
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+			ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin, so your friends' plugin can't download it for them. "
+				"They need this same map installed first. Maps from the Browse tab don't have this problem.");
+			ImGui::PopStyleColor();
 		}
 		ImGui::TextWrapped("Text it or Discord it to them. They open this tab, pick \"I'm joining\" and paste it there. "
 			"\"Copy invite\" is the same code plus setup steps, for friends who don't have the plugin yet.");
