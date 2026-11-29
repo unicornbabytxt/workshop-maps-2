@@ -40,6 +40,15 @@ struct CatalogEntry
 	std::string search;             // lowercase text the search box looks through
 };
 
+// A hosted game found on the local network by the "Find games on my network" button.
+struct FoundGame
+{
+	std::string address;   // ip:port
+	std::string mapId;     // bakkesplugins map number, may be empty
+	std::string mapName;
+	std::string host;      // the host's player name
+};
+
 struct ZipEntry
 {
 	std::string name;
@@ -52,6 +61,7 @@ class WorkshopMaps : public BakkesMod::Plugin::BakkesModPlugin,
 {
 public:
 	void onLoad() override;
+	void onUnload() override;
 
 	// Plugin window (F2 > Plugins > Workshop Maps > Open, or bind "togglemenu workshopmaps2")
 	void Render() override;
@@ -94,7 +104,9 @@ private:
 	void TryOpenPort();
 	void SpawnBall();
 	void DrawBallRing(CanvasWrapper canvas);
-	void FreeRoamTick(int generation, int waited);
+	void HostTick(int generation, int waited, bool freeRoam);
+	void AnswerGameSearches();
+	void FindLocalGames();
 	std::filesystem::path StateFile();
 	void LoadState();
 	void SaveState();
@@ -149,6 +161,9 @@ private:
 	std::atomic<int> catalogVersion_{ 0 };
 	std::atomic<int> catalogState_{ 0 };              // 0 not loaded, 1 loading, 2 ready, 3 couldn't load
 	std::atomic<int> latestBuild_{ 0 };
+	std::atomic<bool> beaconOn_{ false };             // hosting right now, so answer network searches
+	std::atomic<bool> beaconThread_{ false };         // the thread that answers them is alive
+	std::atomic<int> findState_{ 0 };                 // network search: 0 not run, 1 searching, 2 finished
 	std::atomic<int> updateCheck_{ 0 };               // the Check for updates button: 0 not pressed, 1 checking, 2 got an answer, 3 couldn't check
 	int friendsRole_ = 0;                             // Play with Friends: 0 hosting, 1 joining
 	std::atomic<bool> updating_{ false };
@@ -163,6 +178,8 @@ private:
 	std::set<int> thumbFailed_;                                 // pictures that wouldn't download, so we don't keep retrying
 	std::vector<std::filesystem::path> textureDupes_;           // texture files that exist outside the main game folder
 	std::map<std::string, int> matchReady_;                     // map file -> 0 checking, 1 built for matches, 2 not
+	std::string beaconReply_;                                   // what a hosting PC answers when someone searches the network
+	std::vector<FoundGame> foundGames_;                         // games the last network search turned up
 	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
 	std::vector<std::pair<std::string, std::string>> vlans_;    // virtual LAN app name, this PC's address in it
 	std::string status_;
