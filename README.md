@@ -44,9 +44,9 @@ Hit Favorite on a map to pin it to the top of the list. Under your favorites, th
 
 ## Ball height ring
 
-On maps where you play on a raised floor, the game's own ring under the ball sits in the wrong spot. With "Ball height ring" on, the plugin draws its own ring under the ball at the height of the surface your car is driving on. Like the game's ring, the outer ring stays the same size and the inner one grows as the ball comes down. It learns the height as you drive, so it shows up after your wheels have touched the floor. If the ball is over a different level than you, the ring will be off.
+On maps where you play on a raised floor, the game's own ring under the ball sits in the wrong spot. With "Ball height ring" on, the plugin draws its own ring under the ball at the height of the surface your car is driving on. It's sized from measurements of the game's ring: a thin outer ring the size of the ball, and a thick inner band in four pieces that shrinks as the ball goes up and closes into a small cross near the ceiling. It learns the floor height as you drive, so it shows up after your wheels have touched the floor. If the ball is over a different level than you, the ring will be off.
 
-The idea comes from True Ball Height Indicator by CinderBlock. This is a separate, simpler version written from scratch.
+To check it against the real thing, turn on "Ring compare" in Settings and load normal free play. The plugin's ring shows in pink on top of the game's white one.
 
 ## Updates
 
@@ -65,6 +65,8 @@ Hosting:
 2. Pick the map, game mode and player count.
 3. Hit Copy code and send it to your friends. Copy invite is the same code plus setup steps for friends who don't have the plugin yet.
 4. Hit Host this map. You go first, then your friends join.
+
+Free roam (step 2) turns the clock off and keeps everyone's boost full, for running rings and obstacle maps together. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
 
 Joining:
 1. Join the host's network in Radmin VPN.

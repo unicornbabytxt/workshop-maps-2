@@ -27,7 +27,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.6.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.7.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -454,9 +454,6 @@ void WorkshopMaps::onLoad()
 	fs::remove(gameWrapper->GetBakkesModPath() / "plugins" / "WorkshopMaps2.dll.old", ec);
 	CheckForUpdate();
 
-	cvarManager->registerNotifier("wm_ringtest", [this](std::vector<std::string>) {
-		gameWrapper->Execute([this](GameWrapper*) { RingTest(-60); });
-	}, "Hold the ball at set heights so the game's ball ring can be measured (free play)", PERMISSION_ALL);
 	cvarManager->registerNotifier("wm_spawnball", [this](std::vector<std::string>) { SpawnBall(); },
 		"Spawn a ball above your car (host or solo only)", PERMISSION_ALL);
 
@@ -766,6 +763,7 @@ bool WorkshopMaps::InstallZip(const fs::path& zip, const std::string& folderName
 void WorkshopMaps::LoadMap(const MapEntry& map)
 {
 	MarkPlayed(map);
+	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted free roam is over
 	if (freeplayMode_)
 	{
 		// Same game mode the real Free Play uses, so the ball and your own free play bindings come with it.
@@ -1181,8 +1179,45 @@ void WorkshopMaps::HostGame(const MapEntry& map)
 	std::string command = "open " + arena + "?Playtest?game=" + kModeClasses[hostMode_] +
 		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) +
 		"?NumPublicConnections=10?NumOpenPublicConnections=10?Lan?Listen";
-	gameWrapper->Execute([this, command](GameWrapper*) { gameWrapper->ExecuteUnrealCommand(command); });
-	SetStatus("Hosting " + map.name + ". Send your friends the join code.");
+	const bool freeRoam = hostFreeRoam_;
+	gameWrapper->Execute([this, command, freeRoam](GameWrapper*) {
+		const int generation = ++freeRoamGen_;   // stops any free roam loop left over from an earlier game
+		freeRoamMap_.clear();
+		gameWrapper->ExecuteUnrealCommand(command);
+		if (freeRoam) gameWrapper->SetTimeout([this, generation](GameWrapper*) { FreeRoamTick(generation, 0); }, 3.f);
+	});
+	SetStatus("Hosting " + map.name + (freeRoam ? " in free roam." : ".") + " Send your friends the join code.");
+}
+
+// Free roam: while the hosted game is running, keep the clock off and everyone's boost full, so a group can
+// run rings and obstacle maps together without a match getting in the way. Runs twice a second on the host.
+void WorkshopMaps::FreeRoamTick(int generation, int waited)
+{
+	if (generation != freeRoamGen_) return;
+	ServerWrapper server = gameWrapper->GetGameEventAsServer();
+	const std::string map = gameWrapper->GetCurrentMap();
+	if (server.IsNull() || map.empty())
+	{
+		// Still loading. Give up after two minutes, or as soon as the game we were running is gone.
+		if (!freeRoamMap_.empty() || waited > 240) return;
+	}
+	else
+	{
+		if (freeRoamMap_.empty()) freeRoamMap_ = map;
+		if (map != freeRoamMap_) return;   // the host moved on to another map, free roam is over
+		server.SetbUnlimitedTime(1);
+		ArrayWrapper<CarWrapper> cars = server.GetCars();
+		for (int i = 0; i < cars.Count(); ++i)
+		{
+			CarWrapper car = cars.Get(i);
+			if (car.IsNull()) continue;
+			BoostWrapper boost = car.GetBoostComponent();
+			if (boost.IsNull()) continue;
+			boost.SetBoostAmount(1.f);
+			boost.ClientGiveBoost(0.f);
+		}
+	}
+	gameWrapper->SetTimeout([this, generation, waited](GameWrapper*) { FreeRoamTick(generation, waited + 1); }, 0.5f);
 }
 
 // Join code looks like "73.12.4.9:7777/298". The part after the slash is the map number so the map can be installed first.
@@ -1428,55 +1463,8 @@ void WorkshopMaps::CheckLastCrash()
 // drove on. It only uses the normal plugin toolkit, with no reading of game memory, so it can't take the
 // game down. The trade-off: if the ball is over a different level than the one you drove on, the ring is off.
 // Idea credit: True Ball Height Indicator by CinderBlock.
-// Measuring tool: holds the ball still over midfield at a few set heights, a few seconds each, so the game's
-// own ring can be screenshotted and copied. Runs in free play on a normal arena.
-void WorkshopMaps::RingTest(int tick)
-{
-	static const float heights[] = { 93.f, 200.f, 350.f, 500.f, 750.f, 1000.f, 1500.f, 1900.f };
-	const int count = (int)(sizeof(heights) / sizeof(heights[0]));
-	const int ticksPerHeight = 80;   // 20 ticks a second, so 4 seconds at each height
-	if (tick <= -60)
-	{
-		if (ringTestRunning_) return;
-		ringTestRunning_ = true;
-	}
-	ServerWrapper server = gameWrapper->GetGameEventAsServer();
-	const int step = tick < 0 ? -1 : tick / ticksPerHeight;
-	if (server.IsNull() || step >= count)
-	{
-		ringTestRunning_ = false;
-		ringTestHeight_ = 0.f;
-		SetStatus(server.IsNull() ? "Ring test needs free play. Load free play on a normal arena first." : "Ring test finished.", server.IsNull());
-		return;
-	}
-	if (step < 0)
-		ringTestHeight_ = -1.f;      // counting down, gives time to close the window
-	else
-	{
-		BallWrapper ball = server.GetBall();
-		if (!ball.IsNull())
-		{
-			ball.SetLocation(Vector(0.f, 0.f, heights[step]));
-			ball.SetVelocity(Vector(0.f, 0.f, 0.f));
-			ball.SetAngularVelocity(Vector(0.f, 0.f, 0.f), false);
-		}
-		ringTestHeight_ = heights[step];
-	}
-	gameWrapper->SetTimeout([this, tick](GameWrapper*) { RingTest(tick + 1); }, 0.05f);
-}
-
 void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 {
-	if (ringTestHeight_ != 0.f)
-	{
-		// Label every frame so each screenshot says which height it is.
-		char label[96];
-		if (ringTestHeight_ < 0.f) snprintf(label, sizeof(label), "Ring test starting. Close the plugin window.");
-		else snprintf(label, sizeof(label), "Ring test: ball height %d", (int)ringTestHeight_);
-		canvas.SetColor((char)255, (char)255, (char)0, (char)255);
-		canvas.SetPosition(Vector2F{ 40.f, 40.f });
-		canvas.DrawString(label, 3.f, 3.f, true);
-	}
 	if (!ballRing_) return;
 	ServerWrapper server = gameWrapper->GetGameEventAsServer(); // only exists offline or when hosting
 	if (server.IsNull()) return;
@@ -1500,44 +1488,105 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 			floorKnown_ = true;
 		}
 	}
-	// At normal ground level the game's own ring is already right, so stay out of the way.
-	if (!floorKnown_ || std::fabs(floorZ_) < 30.f) return;
+	// At normal ground level the game's own ring is already right, so stay out of the way
+	// (unless the compare switch in Settings is on).
+	const bool compare = ringCompare_;
+	if (!floorKnown_ || (!compare && std::fabs(floorZ_) < 30.f)) return;
 
 	BallWrapper ball = server.GetBall();
 	if (ball.IsNull()) return;
 	const Vector ballLoc = ball.GetLocation();
 	float radius = ball.GetRadius();
-	if (radius < 10.f) radius = 92.f;
-	const float gap = ballLoc.Z - radius - floorZ_;
-	if (gap < 15.f) return; // ball is on (or under) this floor, nothing useful to show
+	if (radius < 10.f) radius = 92.75f;
+	const float height = (ballLoc.Z - floorZ_) * 92.75f / radius;   // ball centre above the floor, as if the ball were normal size
+	if (height < 65.f) return;                                      // the ball is under this floor
 
 	CameraWrapper camera = gameWrapper->GetCamera();
 	if (camera.IsNull()) return;
 	const Vector camLoc = camera.GetLocation();
 	const Vector forward = RotatorToVector(camera.GetRotation());
 
-	// Two rings on the floor under the ball, like the game's own marker: the outer one stays the same size,
-	// the inner one is small when the ball is high and grows out to meet it as the ball comes down.
-	const float closeness = 1.f - std::clamp(gap / 1500.f, 0.f, 1.f);
-	const float innerRadius = radius * (0.15f + 0.85f * closeness);
-	canvas.SetColor((char)255, (char)255, (char)255, (char)235);
-	const int segments = 40;
-	for (int ring = 0; ring < 2; ++ring)
+	// Sizes copied from the game's own ring, measured from screenshots at eight ball heights on a normal arena.
+	// The outer ring is the size of the ball and never changes. The inner ring is a thick band cut into four
+	// pieces. "inner" and "outer" are the band's two edges as a fraction of the outer ring.
+	struct RingSize { float height, inner, outer; };
+	static const RingSize sizes[] = {
+		{   93.f, 0.847f, 0.903f }, {  200.f, 0.783f, 0.866f }, {  350.f, 0.686f, 0.798f }, { 500.f, 0.578f, 0.718f },
+		{  750.f, 0.349f, 0.553f }, { 1000.f, 0.000f, 0.280f }, { 1500.f, 0.000f, 0.250f } };
+	const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
+	float bandInner = sizes[count - 1].inner, bandOuter = sizes[count - 1].outer;
+	if (height <= sizes[0].height) { bandInner = sizes[0].inner; bandOuter = sizes[0].outer; }
+	else
+		for (int i = 1; i < count; ++i)
+			if (height <= sizes[i].height)
+			{
+				const float t = (height - sizes[i - 1].height) / (sizes[i].height - sizes[i - 1].height);
+				bandInner = sizes[i - 1].inner + t * (sizes[i].inner - sizes[i - 1].inner);
+				bandOuter = sizes[i - 1].outer + t * (sizes[i].outer - sizes[i - 1].outer);
+				break;
+			}
+
+	// Turns a spot on the floor (in ring sizes from the middle) into a spot on the screen. False if it's behind the camera.
+	const float floorZ = floorZ_ + 3.f;
+	const auto toScreen = [&](float x, float y, Vector2F& out) -> bool {
+		const Vector point(ballLoc.X + x * radius, ballLoc.Y + y * radius, floorZ);
+		const float ahead = (point.X - camLoc.X) * forward.X + (point.Y - camLoc.Y) * forward.Y + (point.Z - camLoc.Z) * forward.Z;
+		if (ahead < 50.f) return false;
+		out = canvas.ProjectF(point);
+		return true;
+	};
+	// Fills the piece of floor between two edges, each given as a start and end point.
+	const auto fillStrip = [&](float ax0, float ay0, float ax1, float ay1, float bx0, float by0, float bx1, float by1) {
+		Vector2F a0{ 0.f, 0.f }, a1{ 0.f, 0.f }, b0{ 0.f, 0.f }, b1{ 0.f, 0.f };
+		if (!toScreen(ax0, ay0, a0) || !toScreen(ax1, ay1, a1) || !toScreen(bx0, by0, b0) || !toScreen(bx1, by1, b1)) return;
+		canvas.FillTriangle(a0, b0, b1);
+		canvas.FillTriangle(a0, b1, a1);
+		// Thin outlines too, so the shape still shows when it's far away and only a pixel wide.
+		canvas.DrawLine(a0, a1);
+		canvas.DrawLine(b0, b1);
+	};
+
+	if (compare) canvas.SetColor((char)255, (char)60, (char)200, (char)200);   // pink, so it stands out against the game's white ring
+	else canvas.SetColor((char)255, (char)255, (char)255, (char)225);
+	const float degrees = 3.14159265f / 180.f;
+
+	// Outer ring: thin and always the same size.
+	const int outerSegments = 48;
+	for (int i = 0; i < outerSegments; ++i)
 	{
-		const float r = ring == 0 ? radius : innerRadius;
-		Vector2F previous{ 0.f, 0.f };
-		bool previousVisible = false;
-		for (int i = 0; i <= segments; ++i)
+		const float a0 = 360.f * (float)i / outerSegments * degrees, a1 = 360.f * (float)(i + 1) / outerSegments * degrees;
+		fillStrip(std::cos(a0) * 0.986f, std::sin(a0) * 0.986f, std::cos(a1) * 0.986f, std::sin(a1) * 0.986f,
+		          std::cos(a0) * 1.014f, std::sin(a0) * 1.014f, std::cos(a1) * 1.014f, std::sin(a1) * 1.014f);
+	}
+
+	// Inner band: four pieces with a straight slit between them, like a plus sign cut through the middle.
+	// High up the band closes into a small disc, and the slits make it look like a cross.
+	const float slit = 0.035f;   // half the width of a slit
+	if (bandOuter <= slit * 1.6f) return;
+	const float outerTrim = std::asin(slit / bandOuter) / degrees;
+	const bool hollow = bandInner > slit * 1.6f;
+	const float innerTrim = hollow ? std::asin(slit / bandInner) / degrees : 0.f;
+	const int pieceSegments = 10;
+	for (int piece = 0; piece < 4; ++piece)
+	{
+		const float base = 90.f * (float)piece;
+		// When the band has closed into a disc, every inner point is the corner where two slits meet.
+		const float cornerAngle = (base + 45.f) * degrees;
+		const float cornerX = std::cos(cornerAngle) * slit * 1.4142f, cornerY = std::sin(cornerAngle) * slit * 1.4142f;
+		for (int i = 0; i < pieceSegments; ++i)
 		{
-			const float angle = 6.2831853f * (float)i / (float)segments;
-			const Vector point(ballLoc.X + std::cos(angle) * r, ballLoc.Y + std::sin(angle) * r, floorZ_ + 3.f);
-			const float ahead = (point.X - camLoc.X) * forward.X + (point.Y - camLoc.Y) * forward.Y + (point.Z - camLoc.Z) * forward.Z;
-			const bool visible = ahead > 50.f;
-			Vector2F screen{ 0.f, 0.f };
-			if (visible) screen = canvas.ProjectF(point);
-			if (visible && previousVisible) canvas.DrawLine(previous, screen, ring == 0 ? 3.f : 2.f);
-			previous = screen;
-			previousVisible = visible;
+			const float t0 = (float)i / pieceSegments, t1 = (float)(i + 1) / pieceSegments;
+			const float o0 = (base + outerTrim + t0 * (90.f - 2.f * outerTrim)) * degrees;
+			const float o1 = (base + outerTrim + t1 * (90.f - 2.f * outerTrim)) * degrees;
+			float ix0 = cornerX, iy0 = cornerY, ix1 = cornerX, iy1 = cornerY;
+			if (hollow)
+			{
+				const float i0 = (base + innerTrim + t0 * (90.f - 2.f * innerTrim)) * degrees;
+				const float i1 = (base + innerTrim + t1 * (90.f - 2.f * innerTrim)) * degrees;
+				ix0 = std::cos(i0) * bandInner; iy0 = std::sin(i0) * bandInner;
+				ix1 = std::cos(i1) * bandInner; iy1 = std::sin(i1) * bandInner;
+			}
+			fillStrip(ix0, iy0, ix1, iy1, std::cos(o0) * bandOuter, std::sin(o0) * bandOuter, std::cos(o1) * bandOuter, std::sin(o1) * bandOuter);
 		}
 	}
 }
@@ -1952,6 +2001,9 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
 	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
 	ImGui::PopItemWidth();
+	if (ToggleButton("Free roam", hostFreeRoam_)) hostFreeRoam_ = !hostFreeRoam_;
+	ImGui::SameLine();
+	ImGui::TextDisabled("No clock, unlimited boost for everyone. For rings and obstacle maps.");
 
 	SectionTitle("STEP 3: SEND YOUR FRIENDS THIS CODE");
 	if (Trim(ip).empty())
@@ -2236,7 +2288,7 @@ void WorkshopMaps::RenderBody()
 		cvarManager->executeCommand("writeconfig", false);
 	}
 	ImGui::SameLine();
-	ImGui::TextDisabled("Ring under the ball on raised floors. The inner ring grows as the ball drops.");
+	ImGui::TextDisabled("Puts the ball's floor ring back on maps with raised floors.");
 
 	// The list takes whatever room is left, so the sections and footer below it stay on screen.
 	const float listHeight = (std::max)(180.f, ImGui::GetContentRegionAvail().y - 185.f);
@@ -2357,10 +2409,9 @@ void WorkshopMaps::RenderBody()
 			RefreshMaps();
 		}
 		ImGui::Spacing();
-		if (ImGui::SmallButton("Run ring test"))
-			gameWrapper->Execute([this](GameWrapper*) { RingTest(-60); });
+		if (ToggleButton("Ring compare", ringCompare_)) ringCompare_ = !ringCompare_;
 		ImGui::SameLine();
-		ImGui::TextDisabled("Free play only. Holds the ball at set heights for measuring the game's ring.");
+		ImGui::TextDisabled("Draws our ball ring in pink on normal arenas, to check it against the game's.");
 	}
 
 		ImGui::EndTabItem();
