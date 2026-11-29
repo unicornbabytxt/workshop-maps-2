@@ -27,7 +27,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.5.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.6.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -52,6 +52,8 @@ namespace
 	// Built files are published to the "dist" branch of the repo by GitHub Actions.
 	// The Browse tab's map list. It lives in the repo so it can be refreshed without shipping a new build.
 	const char* kCatalogUrl = "https://raw.githubusercontent.com/unicornbabytxt/workshop-maps-2/main/data/maps.tsv";
+	// Same version file as below, read through GitHub's API. No cache in front of it, so it's right the second a build lands.
+	const char* kUpdateApiUrl = "https://api.github.com/repos/unicornbabytxt/workshop-maps-2/contents/version.txt?ref=dist";
 	const char* kUpdateBase = "https://raw.githubusercontent.com/unicornbabytxt/workshop-maps-2/dist/";
 
 	// ---- Look and feel, applied only to this plugin's window ----
@@ -779,21 +781,55 @@ void WorkshopMaps::LoadMap(const MapEntry& map)
 	});
 }
 
-void WorkshopMaps::CheckForUpdate()
+void WorkshopMaps::CheckForUpdate(bool manual)
 {
 	if (WM_BUILD <= 0) return; // local test build
 	// Runs at game start and every time the window opens, but no more than once a minute.
+	// The Check for updates button skips that wait.
 	const auto now = std::chrono::steady_clock::now();
-	if (lastUpdateCheck_.time_since_epoch().count() != 0 && now - lastUpdateCheck_ < std::chrono::seconds(60)) return;
+	const bool checkedBefore = lastUpdateCheck_.time_since_epoch().count() != 0;
+	if (checkedBefore && now - lastUpdateCheck_ < std::chrono::seconds(manual ? 3 : 60)) return;
 	lastUpdateCheck_ = now;
+
+	const auto readBuild = [](int code, const std::string& data) -> int {
+		const std::string text = Trim(data);
+		if (code != 200 || text.empty() || text.size() > 9) return 0;
+		if (!std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); })) return 0;
+		return std::stoi(text);
+	};
+	const auto askRawFile = [this, readBuild, manual]() {
+		CurlRequest req;
+		req.url = std::string(kUpdateBase) + "version.txt";
+		req.verb = "GET";
+		HttpWrapper::SendCurlRequest(req, [this, readBuild, manual](int code, std::string data) {
+			const int build = readBuild(code, data);
+			if (build > 0) latestBuild_ = build;
+			if (manual) updateCheck_ = build > 0 ? 2 : 3;
+		});
+	};
+
+	if (!manual)
+	{
+		askRawFile();
+		return;
+	}
+	// Pressed by hand: ask GitHub directly so a build from a minute ago shows up, and fall back to the
+	// normal file if GitHub says no (it only allows so many of these an hour).
+	updateCheck_ = 1;
 	CurlRequest req;
-	req.url = std::string(kUpdateBase) + "version.txt";
+	req.url = kUpdateApiUrl;
 	req.verb = "GET";
-	HttpWrapper::SendCurlRequest(req, [this](int code, std::string data) {
-		std::string text = Trim(data);
-		if (code != 200 || text.empty() || text.size() > 9) return;
-		if (!std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); })) return;
-		latestBuild_ = std::stoi(text);
+	req.headers["User-Agent"] = kUserAgent;
+	req.headers["Accept"] = "application/vnd.github.raw";
+	HttpWrapper::SendCurlRequest(req, [this, readBuild, askRawFile](int code, std::string data) {
+		const int build = readBuild(code, data);
+		if (build <= 0)
+		{
+			askRawFile();
+			return;
+		}
+		latestBuild_ = build;
+		updateCheck_ = 2;
 	});
 }
 
@@ -1798,55 +1834,95 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 
 void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy)
 {
-	ImGui::TextWrapped("One person hosts, everyone else joins with a code. Everybody needs this plugin and has to launch with anti-cheat disabled.");
+	ImGui::TextWrapped("One person hosts and everyone else joins with a code. Everybody needs this plugin and has to launch Rocket League with anti-cheat off.");
+	ImGui::Spacing();
+
+	// Pick a side first, so only the steps for that side show.
+	ImGui::TextUnformatted("What are you doing?");
+	ImGui::SameLine();
+	if (friendsRole_ == 0 ? PrimaryButton("I'm hosting") : ImGui::Button("I'm hosting")) friendsRole_ = 0;
+	ImGui::SameLine();
+	if (friendsRole_ == 1 ? PrimaryButton("I'm joining") : ImGui::Button("I'm joining")) friendsRole_ = 1;
 	ImGui::Separator();
 
-	// ---- Host ----
-	SectionTitle("HOST A GAME");
-	if (maps.empty())
-		ImGui::TextDisabled("Install a map on the Workshop Maps tab first.");
-	else
+	std::vector<std::pair<std::string, std::string>> vlans;
+	std::string ip;
 	{
-		if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
-		ImGui::PushItemWidth(300);
-		if (ImGui::BeginCombo("Map", maps[hostMap_].name.c_str()))
+		std::lock_guard<std::mutex> lock(mutex_);
+		vlans = vlans_;
+		// A virtual LAN address is the one friends can reach, so use it without being asked.
+		if (Trim(shareIp_).empty() && !vlans.empty()) shareIp_ = vlans[0].second;
+		ip = shareIp_;
+	}
+
+	// ================= Joining =================
+	if (friendsRole_ == 1)
+	{
+		SectionTitle("STEP 1: GET ON THE SAME NETWORK AS THE HOST");
+		if (vlans.empty())
 		{
-			for (int i = 0; i < (int)maps.size(); ++i)
-			{
-				ImGui::PushID(i);
-				if (ImGui::Selectable(maps[i].name.c_str(), i == hostMap_)) hostMap_ = i;
-				ImGui::PopID();
-			}
-			ImGui::EndCombo();
-		}
-		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
-		ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
-		ImGui::PopItemWidth();
-		const int matchReady = MatchReadyState(maps[hostMap_].file);
-		if (matchReady == 0)
-			ImGui::TextDisabled("Checking if this map can be hosted...");
-		else if (matchReady == 2)
-		{
-			ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-			ImGui::TextWrapped("This map isn't built for matches. It has no kickoff spot for the game to use, "
-				"and hosting it will probably crash Rocket League. Pick a different map to play with friends.");
-			ImGui::PopStyleColor();
-			if (ImGui::Button("Host anyway")) HostGame(maps[hostMap_]);
+			ImGui::TextWrapped("Install the free Radmin VPN app and join the host's network in it. The host gives you the network name and password. "
+				"Skip this step if the host opened their router instead.");
+			if (ImGui::Button("Get Radmin VPN (opens browser)"))
+				ShellExecuteA(nullptr, "open", kRadminUrl, nullptr, nullptr, SW_SHOWNORMAL);
+			ImGui::SameLine();
+			if (ImGui::Button("Check again")) RefreshVlans();
 		}
 		else
 		{
-			if (PrimaryButton("Host this map")) HostGame(maps[hostMap_]);
-			ImGui::SameLine();
-			ImGui::TextDisabled("You pick teams in game like a normal private match.");
+			ImGui::TextColored(kGood, "%s is running on this PC.", vlans[0].first.c_str());
+			ImGui::TextWrapped("Make sure you joined the host's network inside that app.");
 		}
 
-		ImGui::Spacing();
-		ImGui::TextUnformatted("Your join code");
-		std::string ip;
+		SectionTitle("STEP 2: PASTE THE CODE THE HOST SENT YOU");
+		ImGui::PushItemWidth(300);
+		bool enter = ImGui::InputTextWithHint("##join", "Paste the host's code here", &joinBuf_, ImGuiInputTextFlags_EnterReturnsTrue);
+		ImGui::PopItemWidth();
+		ImGui::SameLine();
+		if (PrimaryButton("Join") || enter) JoinGame(joinBuf_);
+		ImGui::TextWrapped("Wait until the host is in the map, then hit Join. If you don't have the map, the plugin installs it first, then you hit Join again. "
+			"If joining fails right after an install, restart Rocket League once and try again.");
+		if (busy) ImGui::ProgressBar(progress_.load(), ImVec2(-1, 0));
+		return;
+	}
+
+	// ================= Hosting =================
+	if (maps.empty())
+	{
+		ImGui::TextDisabled("Install a map on the Workshop Maps or Browse tab first.");
+		return;
+	}
+	if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
+
+	SectionTitle("STEP 1: GET EVERYONE ON THE SAME NETWORK");
+	if (vlans.empty())
+	{
+		ImGui::TextWrapped("Easiest way, no router work: everybody installs the free Radmin VPN app. You create a network in it and give your friends "
+			"the network name and password so they can join it. Then hit Check again.");
+		if (ImGui::Button("Get Radmin VPN (opens browser)"))
+			ShellExecuteA(nullptr, "open", kRadminUrl, nullptr, nullptr, SW_SHOWNORMAL);
+		ImGui::SameLine();
+		if (ImGui::Button("Check again")) RefreshVlans();
+	}
+	else
+	{
+		for (int i = 0; i < (int)vlans.size(); ++i)
 		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			ip = shareIp_;
+			ImGui::PushID(2000 + i);
+			ImGui::Text("%s found. Your address: %s", vlans[i].first.c_str(), vlans[i].second.c_str());
+			ImGui::SameLine();
+			if (Trim(ip) == vlans[i].second) ImGui::TextColored(kGood, "In use");
+			else if (ImGui::SmallButton("Use this address"))
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				shareIp_ = vlans[i].second;
+			}
+			ImGui::PopID();
 		}
+		ImGui::TextWrapped("Your friends join your network inside that app. Nobody touches a router. You don't type this address anywhere, it's already in your code below.");
+	}
+	if (ImGui::TreeNode("Not using Radmin? Use your router instead"))
+	{
 		ImGui::PushItemWidth(200);
 		if (ImGui::InputTextWithHint("##ip", "Your IP address", &ip))
 		{
@@ -1856,76 +1932,79 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::PopItemWidth();
 		ImGui::SameLine();
 		if (ImGui::Button("Find my IP")) FindPublicIp();
-		if (!Trim(ip).empty())
-		{
-			std::string code = Trim(ip) + ":" + std::to_string(kPort);
-			if (!maps[hostMap_].id.empty()) code += "/" + maps[hostMap_].id;
-			ImGui::Text("Code: %s", code.c_str());
-			ImGui::SameLine();
-			if (ImGui::Button("Copy code")) ImGui::SetClipboardText(code.c_str());
-			ImGui::SameLine();
-			if (ImGui::Button("Copy invite"))
-			{
-				const std::string invite =
-					"Join my Rocket League workshop map!\n"
-					"1. Get the Workshop Maps 2.0 plugin: " + std::string(kPluginDownloadUrl) + "\n"
-					"   Drop it in your BakkesMod plugins folder (BakkesMod > File > Open BakkesMod folder > plugins).\n"
-					"2. Launch Rocket League with anti-cheat off, press F6 and type: plugin load workshopmaps2\n"
-					"3. F2 > Plugins > Workshop Maps 2.0 > Open, go to Play with Friends, paste this code and hit Join:\n"
-					+ code;
-				ImGui::SetClipboardText(invite.c_str());
-				SetStatus("Invite copied. Paste it to your friend.");
-			}
-		}
-		// ---- Easiest path: a virtual LAN app, no router work ----
-		SectionTitle("NO ROUTER SETUP (EASIEST)");
-		std::vector<std::pair<std::string, std::string>> vlans;
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			vlans = vlans_;
-		}
-		if (vlans.empty())
-		{
-			ImGui::TextWrapped("Everybody installs a free virtual LAN app like Radmin VPN and joins the same network in it. "
-				"Come back here after and the plugin picks up your address by itself.");
-			if (ImGui::Button("Get Radmin VPN (opens browser)"))
-				ShellExecuteA(nullptr, "open", kRadminUrl, nullptr, nullptr, SW_SHOWNORMAL);
-			ImGui::SameLine();
-			if (ImGui::Button("Check again")) RefreshVlans();
-		}
-		else
-		{
-			for (int i = 0; i < (int)vlans.size(); ++i)
-			{
-				ImGui::PushID(2000 + i);
-				ImGui::Text("%s found: %s", vlans[i].first.c_str(), vlans[i].second.c_str());
-				ImGui::SameLine();
-				if (ImGui::SmallButton("Use this address"))
-				{
-					std::lock_guard<std::mutex> lock(mutex_);
-					shareIp_ = vlans[i].second;
-				}
-				ImGui::PopID();
-			}
-			ImGui::TextWrapped("Friends have to be in the same network in that app. Nobody needs to touch a router.");
-		}
-
-		SectionTitle("OR OPEN YOUR ROUTER");
 		if (ImGui::Button("Open my router port automatically")) TryOpenPort();
 		ImGui::TextWrapped("If the router refuses, forward UDP port 7777 to this PC in your router settings.");
+		ImGui::TreePop();
 	}
 
-	ImGui::Separator();
-
-	// ---- Join ----
-	SectionTitle("JOIN A GAME");
+	SectionTitle("STEP 2: PICK THE MAP");
 	ImGui::PushItemWidth(300);
-	bool enter = ImGui::InputTextWithHint("##join", "Paste the host's join code", &joinBuf_, ImGuiInputTextFlags_EnterReturnsTrue);
+	if (ImGui::BeginCombo("Map", maps[hostMap_].name.c_str()))
+	{
+		for (int i = 0; i < (int)maps.size(); ++i)
+		{
+			ImGui::PushID(i);
+			if (ImGui::Selectable(maps[i].name.c_str(), i == hostMap_)) hostMap_ = i;
+			ImGui::PopID();
+		}
+		ImGui::EndCombo();
+	}
+	ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
+	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
 	ImGui::PopItemWidth();
-	ImGui::SameLine();
-	if (PrimaryButton("Join") || enter) JoinGame(joinBuf_);
-	ImGui::TextWrapped("If you don't have the map, the plugin installs it first. Then hit Join again. If the join fails right after an install, restart Rocket League once and try again.");
-	if (busy) ImGui::ProgressBar(progress_.load(), ImVec2(-1, 0));
+
+	SectionTitle("STEP 3: SEND YOUR FRIENDS THIS CODE");
+	if (Trim(ip).empty())
+		ImGui::TextDisabled("Your code shows up here once step 1 is done.");
+	else
+	{
+		std::string code = Trim(ip) + ":" + std::to_string(kPort);
+		if (!maps[hostMap_].id.empty()) code += "/" + maps[hostMap_].id;
+		bool usingVlan = false;
+		for (const auto& v : vlans) if (v.second == Trim(ip)) usingVlan = true;
+		ImGui::Text("Your code: %s", code.c_str());
+		ImGui::SameLine();
+		if (PrimaryButton("Copy code"))
+		{
+			ImGui::SetClipboardText(code.c_str());
+			SetStatus("Code copied. Send it to your friends.");
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Copy invite"))
+		{
+			const std::string invite =
+				"Join my Rocket League workshop map!\n"
+				"1. Get the Workshop Maps 2.0 plugin: " + std::string(kPluginDownloadUrl) + "\n"
+				"   Drop it in your BakkesMod plugins folder (BakkesMod > File > Open BakkesMod folder > plugins).\n"
+				"2. Launch Rocket League with anti-cheat off, press F6 and type: plugin load workshopmaps2\n"
+				+ std::string(usingVlan ? "3. Install Radmin VPN (free) and join my network in it. I'll send you the network name and password.\n" : "") +
+				std::string(usingVlan ? "4" : "3") + ". F2 > Plugins > Workshop Maps 2.0 > Open, go to Play with Friends, pick \"I'm joining\", paste this code and hit Join:\n"
+				+ code;
+			ImGui::SetClipboardText(invite.c_str());
+			SetStatus("Invite copied. Paste it to your friend.");
+		}
+		ImGui::TextWrapped("Text it or Discord it to them. They open this tab, pick \"I'm joining\" and paste it there. "
+			"\"Copy invite\" is the same code plus setup steps, for friends who don't have the plugin yet.");
+	}
+
+	SectionTitle("STEP 4: START THE GAME");
+	const int matchReady = MatchReadyState(maps[hostMap_].file);
+	if (matchReady == 0)
+		ImGui::TextDisabled("Checking if this map can be hosted...");
+	else if (matchReady == 2)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		ImGui::TextWrapped("This map isn't built for matches. It has no kickoff spot for the game to use, "
+			"and hosting it will probably crash Rocket League. Pick a different map to play with friends.");
+		ImGui::PopStyleColor();
+		if (ImGui::Button("Host anyway")) HostGame(maps[hostMap_]);
+	}
+	else
+	{
+		if (PrimaryButton("Host this map")) HostGame(maps[hostMap_]);
+		ImGui::SameLine();
+		ImGui::TextDisabled("You go first. Once you're in the map, your friends hit Join.");
+	}
 }
 
 void WorkshopMaps::SetImGuiContext(uintptr_t ctx)
@@ -2304,6 +2383,24 @@ void WorkshopMaps::RenderBody()
 
 	ImGui::Spacing();
 	ImGui::TextDisabled("Workshop Maps 2.0  build %d", WM_BUILD);
+	if (WM_BUILD > 0)
+	{
+		ImGui::SameLine();
+		const int check = updateCheck_;
+		if (check == 1) ImGui::TextDisabled("Checking...");
+		else if (ImGui::SmallButton("Check for updates")) CheckForUpdate(true);
+		if (check == 2)
+		{
+			ImGui::SameLine();
+			if (latestBuild_ > WM_BUILD) ImGui::TextColored(kWarn, "Build %d is out. Update at the top.", latestBuild_.load());
+			else ImGui::TextColored(kGood, "You're on the newest build.");
+		}
+		else if (check == 3)
+		{
+			ImGui::SameLine();
+			ImGui::TextColored(kWarn, "Couldn't check. Try again in a minute.");
+		}
+	}
 	ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 150);
 	if (ImGui::SmallButton("Support the plugin"))
 		ShellExecuteA(nullptr, "open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);

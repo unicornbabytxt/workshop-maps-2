@@ -50,7 +50,7 @@ The idea comes from True Ball Height Indicator by CinderBlock. This is a separat
 
 ## Updates
 
-When a newer build is out, an "Update now" button shows at the top of the plugin. Hit it, then restart Rocket League.
+When a newer build is out, an "Update now" button shows at the top of the plugin. Hit it, then restart Rocket League. The plugin looks for a new build when the game starts and each time you open the window. To look right now, hit "Check for updates" at the bottom of the window.
 
 ## Workshop textures
 
@@ -58,14 +58,19 @@ Most maps need the shared workshop textures or they look black or pink. The plug
 
 ## Play with friends
 
-Open the Play with Friends tab.
+Open the Play with Friends tab and pick "I'm hosting" or "I'm joining". Each side gets its own numbered steps.
 
-- Host: pick a map, hit Host this map, hit Find my IP, then Copy code and send it to your friends. Hit "Open my router port automatically" once so they can reach you.
-- Friends: paste the code and hit Join. The plugin installs the map first if they don't have it.
+Hosting:
+1. Get everyone on the same network. Easiest way with no router work: everybody installs the free Radmin VPN app, you create a network in it, and your friends join it. The plugin finds your address by itself. (ZeroTier, Tailscale and Hamachi work too.)
+2. Pick the map, game mode and player count.
+3. Hit Copy code and send it to your friends. Copy invite is the same code plus setup steps for friends who don't have the plugin yet.
+4. Hit Host this map. You go first, then your friends join.
 
-Easiest way with no router work: everyone installs a free virtual LAN app (Radmin VPN, ZeroTier, Tailscale, or Hamachi) and joins the same network in it. The plugin finds your address in that app and you hit "Use this address".
+Joining:
+1. Join the host's network in Radmin VPN.
+2. Paste the host's code and hit Join. The plugin installs the map first if you don't have it.
 
-If you'd rather not, hit "Open my router port automatically", or forward UDP port 7777 to the host PC.
+Not using Radmin? Under step 1 on the hosting side, open "Use your router instead", hit Find my IP and "Open my router port automatically", or forward UDP port 7777 to the host PC.
 
 ## Notes
 
