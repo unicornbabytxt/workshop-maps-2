@@ -48,6 +48,13 @@ struct CatalogName
 	std::string label;   // "Name by Author", for showing what it matched
 };
 
+// What the My Maps list shows for an installed map that's also in the Browse list.
+struct CatalogPic
+{
+	std::string image;   // cover picture address, empty if the map has none
+	std::string info;    // "by Author   |   Rings   |   #298"
+};
+
 // A hosted game found on the local network by the "Find games on my network" button.
 struct FoundGame
 {
@@ -125,7 +132,11 @@ private:
 	void LoadCatalog(bool force);
 	int MatchCatalog(const std::string& mapName, std::string& label);
 	void QueueReinstall(const std::string& id, const std::filesystem::path& oldFile);
-	std::shared_ptr<ImageWrapper> GetThumb(const CatalogEntry& entry, bool mayDownload);
+	std::shared_ptr<ImageWrapper> GetThumb(int id, const std::string& url, bool mayDownload);
+	std::shared_ptr<ImageWrapper> GetSmallThumb(int id, const std::string& url);
+	void FetchThumb(int id, const std::string& url);
+	bool DrawRowThumb(int id, const std::string& url, float height);
+	void DrawBigPicture(int id, const std::string& url, bool settled);
 	void CheckForUpdate(bool manual = false);
 	void InstallUpdate();
 	void SetStatus(const std::string& text, bool isError = false);
@@ -162,7 +173,11 @@ private:
 	bool gotoBrowse_ = false;                         // jump to the Browse tab on the next frame
 	std::map<int, std::shared_ptr<ImageWrapper>> thumbs_;   // cover pictures loaded right now, by map number (UI thread only)
 	std::vector<int> thumbOrder_;                     // oldest loaded picture first
-	std::atomic<int> thumbDownloading_{ 0 };          // map number whose picture is downloading, 0 if none
+	std::map<int, std::shared_ptr<ImageWrapper>> smallThumbs_;   // small pictures for the list rows, by map number (UI thread only)
+	std::vector<int> smallOrder_;                     // oldest loaded small picture first
+	std::map<int, double> thumbCheckAt_;              // when to next look on disk for a map's small picture
+	std::vector<std::shared_ptr<ImageWrapper>> retiredThumbs_;   // pictures dropped this frame, let go at the start of the next one
+	std::map<int, CatalogPic> catalogById_;           // picture and details by map number, for My Maps (UI thread only)
 	int hoverId_ = 0;                                 // map the mouse is resting on in Browse
 	double hoverSince_ = 0;
 	std::vector<CatalogName> catalogIndex_;           // names from the Browse list, for matching installed maps (UI thread only)
@@ -193,6 +208,8 @@ private:
 	std::vector<ZipEntry> zips_;
 	std::vector<CatalogEntry> catalog_;
 	std::set<int> thumbFailed_;                                 // pictures that wouldn't download, so we don't keep retrying
+	std::set<int> smallFailed_;                                 // pictures that downloaded but couldn't be shrunk for the lists
+	std::set<int> thumbBusy_;                                   // pictures being downloaded or shrunk right now
 	std::vector<std::filesystem::path> textureDupes_;           // texture files that exist outside the main game folder
 	std::map<std::string, int> matchReady_;                     // map file -> 0 checking, 1 built for matches, 2 not
 	std::string replaceId_;                                     // map number being reinstalled over an old copy

@@ -1,4 +1,5 @@
 #include "WorkshopMaps.h"
+#include "Thumbs.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -29,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.1", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.2", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -1956,46 +1957,57 @@ void WorkshopMaps::SpawnBall()
 	});
 }
 
-// Returns a map's cover picture once it's ready to draw, or nothing while it's still on its way.
-// Pictures download the first time a map is hovered and are kept on disk after that.
-std::shared_ptr<ImageWrapper> WorkshopMaps::GetThumb(const CatalogEntry& entry, bool mayDownload)
+// "by Author   |   Rings, Obstacle course   |   #298"
+static std::string CatalogInfoLine(const CatalogEntry& e)
 {
-	if (entry.image.empty()) return nullptr;
-	if (auto it = thumbs_.find(entry.id); it != thumbs_.end()) return it->second;
-	if (!mayDownload || thumbDownloading_ == entry.id) return nullptr;
+	std::string info = e.author.empty() ? "" : "by " + e.author;
+	if (!e.tags.empty())
+	{
+		std::string tags = e.tags;
+		ReplaceAll(tags, ",", ", ");
+		info += (info.empty() ? "" : "   |   ") + tags;
+	}
+	info += (info.empty() ? "" : "   |   ") + std::string("#") + std::to_string(e.id);
+	return info;
+}
+
+// Gets a map's cover picture onto disk in the background: the full picture for the hover box and a small
+// copy for the list rows. Fine to call every frame, it does nothing while that picture is being worked on.
+void WorkshopMaps::FetchThumb(int id, const std::string& url)
+{
+	if (id <= 0 || url.rfind(kCdn, 0) != 0) return;   // pictures only ever come from the site's own file host
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (thumbFailed_.count(entry.id)) return nullptr;
+		if (thumbFailed_.count(id) || thumbBusy_.count(id) || thumbBusy_.size() >= 3) return;   // a few at a time
+		thumbBusy_.insert(id);
 	}
-
 	const fs::path dir = gameWrapper->GetDataFolder() / "workshopmaps" / "thumbs";
-	const fs::path file = dir / (std::to_string(entry.id) + ".jpg");
+	const fs::path file = dir / (std::to_string(id) + ".jpg");
+	const fs::path mini = dir / (std::to_string(id) + "_s.jpg");
 	std::error_code ec;
+	fs::create_directories(dir, ec);
+
+	auto shrink = [this, id, file, mini]() {
+		std::error_code ec;
+		const bool ok = fs::exists(mini, ec) || MakeSmallPicture(file, mini, 192, 108);
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!ok) smallFailed_.insert(id);
+		thumbBusy_.erase(id);
+	};
 	if (fs::exists(file, ec) && fs::file_size(file, ec) > 0)
 	{
-		// Pictures can be big, so only a handful stay loaded at once.
-		while (thumbOrder_.size() >= 6)
-		{
-			thumbs_.erase(thumbOrder_.front());
-			thumbOrder_.erase(thumbOrder_.begin());
-		}
-		auto image = std::make_shared<ImageWrapper>(file.wstring(), false, true);
-		thumbs_[entry.id] = image;
-		thumbOrder_.push_back(entry.id);
-		return image;
+		// Downloaded by an older version that only kept the full picture.
+		std::thread(shrink).detach();
+		return;
 	}
 
-	if (thumbDownloading_ != 0) return nullptr;   // one at a time
-	thumbDownloading_ = entry.id;
-	fs::create_directories(dir, ec);
 	fs::path part = file;
 	part += ".part";
-	const int id = entry.id;
 	CurlRequest req;
-	req.url = entry.image;
+	req.url = url;
 	req.verb = "GET";
 	req.headers["User-Agent"] = kUserAgent;
-	HttpWrapper::SendCurlRequest(req, part.wstring(), [this, id, file, part](int code, std::wstring) {
+	HttpWrapper::SendCurlRequest(req, part.wstring(), [this, id, file, part, shrink](int code, std::wstring) {
 		std::error_code ec;
 		const auto size = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
 		bool ok = code == 200 && size > 0 && size < 8 * 1024 * 1024;
@@ -2004,15 +2016,138 @@ std::shared_ptr<ImageWrapper> WorkshopMaps::GetThumb(const CatalogEntry& entry, 
 			fs::rename(part, file, ec);
 			ok = !ec;
 		}
-		if (!ok)
+		if (ok)
 		{
-			fs::remove(part, ec);
-			std::lock_guard<std::mutex> lock(mutex_);
-			thumbFailed_.insert(id);
+			shrink();
+			return;
 		}
-		thumbDownloading_ = 0;
+		fs::remove(part, ec);
+		std::lock_guard<std::mutex> lock(mutex_);
+		thumbFailed_.insert(id);
+		thumbBusy_.erase(id);
 	});
+}
+
+// Returns a map's full cover picture once it's ready to draw, or nothing while it's still on its way.
+// Pictures are kept on disk after the first download.
+std::shared_ptr<ImageWrapper> WorkshopMaps::GetThumb(int id, const std::string& url, bool mayDownload)
+{
+	if (id <= 0 || url.empty()) return nullptr;
+	if (auto it = thumbs_.find(id); it != thumbs_.end()) return it->second;
+	if (!mayDownload) return nullptr;
+
+	const fs::path file = gameWrapper->GetDataFolder() / "workshopmaps" / "thumbs" / (std::to_string(id) + ".jpg");
+	std::error_code ec;
+	if (fs::exists(file, ec) && fs::file_size(file, ec) > 0)
+	{
+		// Full pictures can be big, so only a handful stay loaded at once.
+		while (thumbOrder_.size() >= 6)
+		{
+			if (auto old = thumbs_.find(thumbOrder_.front()); old != thumbs_.end())
+			{
+				retiredThumbs_.push_back(old->second);
+				thumbs_.erase(old);
+			}
+			thumbOrder_.erase(thumbOrder_.begin());
+		}
+		auto image = std::make_shared<ImageWrapper>(file.wstring(), false, true);
+		thumbs_[id] = image;
+		thumbOrder_.push_back(id);
+		return image;
+	}
+	FetchThumb(id, url);
 	return nullptr;
+}
+
+// Returns the small copy of a map's cover picture for a list row, or nothing while it's still on its way.
+std::shared_ptr<ImageWrapper> WorkshopMaps::GetSmallThumb(int id, const std::string& url)
+{
+	if (id <= 0 || url.empty()) return nullptr;
+	if (auto it = smallThumbs_.find(id); it != smallThumbs_.end()) return it->second;
+
+	// Not loaded yet: look for it a few times a second, not every frame.
+	const double now = ImGui::GetTime();
+	double& next = thumbCheckAt_[id];
+	if (now < next) return nullptr;
+	next = now + 0.3;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (thumbFailed_.count(id) || smallFailed_.count(id))
+		{
+			next = now + 3600.0;
+			return nullptr;
+		}
+		if (thumbBusy_.count(id)) return nullptr;
+	}
+
+	const fs::path mini = gameWrapper->GetDataFolder() / "workshopmaps" / "thumbs" / (std::to_string(id) + "_s.jpg");
+	std::error_code ec;
+	if (fs::exists(mini, ec) && fs::file_size(mini, ec) > 0)
+	{
+		// These are tiny, so hundreds can stay loaded. The cap only matters if the list grows a lot.
+		while (smallOrder_.size() >= 600)
+		{
+			if (auto old = smallThumbs_.find(smallOrder_.front()); old != smallThumbs_.end())
+			{
+				retiredThumbs_.push_back(old->second);
+				smallThumbs_.erase(old);
+			}
+			smallOrder_.erase(smallOrder_.begin());
+		}
+		auto image = std::make_shared<ImageWrapper>(mini.wstring(), false, true);
+		smallThumbs_[id] = image;
+		smallOrder_.push_back(id);
+		return image;
+	}
+	FetchThumb(id, url);
+	return nullptr;
+}
+
+// The small picture at the start of a list row. Rows without a picture get an empty box the same size, so
+// everything still lines up. Returns true while the mouse is on it.
+bool WorkshopMaps::DrawRowThumb(int id, const std::string& url, float height)
+{
+	const ImVec2 size(std::floor(height * 16.f / 9.f), height);
+	const ImVec2 p0 = ImGui::GetCursorScreenPos();
+	const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+	void* texture = nullptr;
+	if (id > 0 && !url.empty() && ImGui::IsRectVisible(size))   // rows scrolled out of view don't load anything
+	{
+		std::shared_ptr<ImageWrapper> picture = GetSmallThumb(id, url);
+		if (picture && picture->IsLoadedForImGui()) texture = picture->GetImGuiTex();
+	}
+	ImGui::Dummy(size);
+	const bool hovered = ImGui::IsItemHovered();
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	if (texture)
+		draw->AddImageRounded((ImTextureID)texture, p0, p1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 3.f);
+	else
+		draw->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 14), 3.f);
+	return hovered;
+}
+
+// Inside a hover box: a map's full picture, or a note while it's on its way.
+void WorkshopMaps::DrawBigPicture(int id, const std::string& url, bool settled)
+{
+	if (url.empty()) return;
+	std::shared_ptr<ImageWrapper> picture = GetThumb(id, url, settled);
+	if (picture && picture->IsLoadedForImGui())
+	{
+		const Vector2F size = picture->GetSizeF();
+		if (void* texture = size.X > 1.f && size.Y > 1.f ? picture->GetImGuiTex() : nullptr)
+		{
+			float w = 380.f, h = w * size.Y / size.X;
+			if (h > 240.f) { h = 240.f; w = h * size.X / size.Y; }
+			ImGui::Image((ImTextureID)texture, ImVec2(w, h));
+			return;
+		}
+	}
+	bool failed = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		failed = thumbFailed_.count(id) > 0;
+	}
+	if (!failed) ImGui::TextDisabled("Loading picture...");
 }
 
 // Browse tab: every map from bakkesplugins.com in one searchable list, with one-click install.
@@ -2125,6 +2260,7 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 	const float listHeight = (std::max)(180.f, ImGui::GetContentRegionAvail().y - 95.f);
 	ImGui::BeginChild("##browse", ImVec2(0, listHeight), true);
 	const float rightEdge = ImGui::GetWindowContentRegionWidth();
+	const float rowThumbH = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + ImGui::GetTextLineHeight();
 	for (const CatalogEntry& e : catalogView_)
 	{
 		if (!filter.empty() && e.search.find(filter) == std::string::npos) continue;
@@ -2136,6 +2272,12 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 		const MapEntry* installed = nullptr;
 		if (auto it = byId.find(std::to_string(e.id)); it != byId.end()) installed = it->second;
 		else if (auto it2 = byName.find(NameKey(e.name)); it2 != byName.end()) installed = it2->second;
+
+		// Small picture down the left side, with the two lines of text next to it.
+		const bool thumbHovered = DrawRowThumb(e.id, e.image, rowThumbH);
+		ImGui::SameLine();
+		const float textX = ImGui::GetCursorPosX();
+		ImGui::BeginGroup();
 
 		const bool isTextures = e.id == kTexturesMapId;
 		if (isTextures) installed = nullptr;
@@ -2167,21 +2309,15 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 			ImGui::TextColored(kGood, "Installed");
 		}
 		const std::string count = ShortCount(e.downloads) + " downloads";
-		ImGui::SameLine(rightEdge - ImGui::CalcTextSize(count.c_str()).x - 4.f);
+		ImGui::SameLine(rightEdge - textX - ImGui::CalcTextSize(count.c_str()).x - 4.f);   // positions inside a group count from where the group starts
 		ImGui::TextDisabled("%s", count.c_str());
 
 		// Second line: who made it, what kind of map it is, and the map number.
-		std::string info = e.author.empty() ? "" : "by " + e.author;
-		if (!e.tags.empty())
-		{
-			std::string tags = e.tags;
-			ReplaceAll(tags, ",", ", ");
-			info += (info.empty() ? "" : "   |   ") + tags;
-		}
-		info += (info.empty() ? "" : "   |   ") + std::string("#") + std::to_string(e.id);
-		ImGui::TextDisabled("%s", info.c_str());
+		ImGui::TextDisabled("%s", CatalogInfoLine(e).c_str());
+		const bool infoHovered = ImGui::IsItemHovered();
+		ImGui::EndGroup();
 
-		if (nameHovered || ImGui::IsItemHovered())
+		if (nameHovered || infoHovered || thumbHovered)
 		{
 			anyHovered = true;
 			if (hoverId_ != e.id)
@@ -2189,26 +2325,12 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 				hoverId_ = e.id;
 				hoverSince_ = ImGui::GetTime();
 			}
-			// Wait a beat before fetching a picture, so sweeping the mouse down the list doesn't download them all.
+			// Wait a beat before fetching the full picture, so sweeping the mouse down the list doesn't download them all.
 			const bool settled = ImGui::GetTime() - hoverSince_ > 0.25;
-			std::shared_ptr<ImageWrapper> picture = GetThumb(e, settled);
 			if (!e.description.empty() || !e.image.empty())
 			{
 				ImGui::BeginTooltip();
-				bool drawn = false;
-				if (picture && picture->IsLoadedForImGui())
-				{
-					const Vector2F size = picture->GetSizeF();
-					if (void* texture = size.X > 1.f && size.Y > 1.f ? picture->GetImGuiTex() : nullptr)
-					{
-						float w = 380.f, h = w * size.Y / size.X;
-						if (h > 240.f) { h = 240.f; w = h * size.X / size.Y; }
-						ImGui::Image((ImTextureID)texture, ImVec2(w, h));
-						drawn = true;
-					}
-				}
-				if (!drawn && !e.image.empty() && (thumbDownloading_ == e.id || !settled || picture))
-					ImGui::TextDisabled("Loading picture...");
+				DrawBigPicture(e.id, e.image, settled);
 				ImGui::PushTextWrapPos(380.f);
 				if (!e.description.empty()) ImGui::TextUnformatted(e.description.c_str());
 				if (!e.updated.empty()) ImGui::TextDisabled("Updated %s", e.updated.c_str());
@@ -2223,7 +2345,7 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 	if (shown == 0) ImGui::TextWrapped("Nothing matches that. Try a shorter search or pick All maps.");
 	ImGui::EndChild();
 
-	ImGui::TextDisabled("%d of %d maps. Hover a map for its picture and description.", shown, (int)catalogView_.size());
+	ImGui::TextDisabled("%d of %d maps. Hover a map for a bigger picture and its description.", shown, (int)catalogView_.size());
 	ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 150);
 	if (ImGui::SmallButton("Open the website"))
 		ShellExecuteA(nullptr, "open", kSite, nullptr, nullptr, SW_SHOWNORMAL);
@@ -2580,6 +2702,8 @@ void WorkshopMaps::RenderBody()
 	}
 	const bool busy = busy_;
 
+	retiredThumbs_.clear();   // last frame has been drawn, so pictures dropped during it can go now
+
 	// Names from the Browse list, so installed maps can be recognised and reinstalled through the plugin.
 	LoadCatalog(false);
 	if (catalogVersion_ != catalogIndexSeen_)
@@ -2587,9 +2711,13 @@ void WorkshopMaps::RenderBody()
 		std::lock_guard<std::mutex> lock(mutex_);
 		catalogIndexSeen_ = catalogVersion_;
 		catalogIndex_.clear();
+		catalogById_.clear();
 		for (const CatalogEntry& e : catalog_)
 			if (e.id != kTexturesMapId)
+			{
 				catalogIndex_.push_back({ NameKey(e.name), e.id, e.name + (e.author.empty() ? "" : " by " + e.author) });
+				catalogById_[e.id] = { e.image, CatalogInfoLine(e) };
+			}
 	}
 	// A reinstall just finished: move the favorite star and "last played" from the old copy to the fresh one.
 	{
@@ -2851,11 +2979,35 @@ void WorkshopMaps::RenderBody()
 	ImGui::BeginChild("##maps", ImVec2(0, listHeight), true);
 	if (maps.empty())
 		ImGui::TextWrapped("No maps yet. Type a map number above and hit Install.");
+	const float rowThumbH = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + ImGui::GetTextLineHeight();
+	bool anyThumbHovered = false;
 	for (int i = 0; i < (int)maps.size(); ++i)
 	{
 		const MapEntry& map = maps[i];
 		if (!filter.empty() && Lower(map.name).find(filter) == std::string::npos) continue;
 		ImGui::PushID(i);
+
+		// The picture and the second line come from the Browse list, when this map is in it.
+		const int catalogId = !map.id.empty() ? std::atoi(map.id.c_str()) : matchId[i];
+		const CatalogPic* pic = nullptr;
+		if (catalogId > 0)
+			if (auto it = catalogById_.find(catalogId); it != catalogById_.end()) pic = &it->second;
+		const bool hasPicture = pic && !pic->image.empty();
+		if (DrawRowThumb(hasPicture ? catalogId : 0, hasPicture ? pic->image : std::string(), rowThumbH) && hasPicture)
+		{
+			anyThumbHovered = true;
+			if (hoverId_ != catalogId)
+			{
+				hoverId_ = catalogId;
+				hoverSince_ = ImGui::GetTime();
+			}
+			ImGui::BeginTooltip();
+			DrawBigPicture(catalogId, pic->image, ImGui::GetTime() - hoverSince_ > 0.25);
+			ImGui::EndTooltip();
+		}
+		ImGui::SameLine();
+		const float textX = ImGui::GetCursorPosX();   // positions inside a group count from where the group starts
+		ImGui::BeginGroup();
 		if (PrimaryButton("Play")) LoadMap(map);
 		ImGui::SameLine();
 		ImGui::TextUnformatted(map.name.c_str());
@@ -2871,7 +3023,7 @@ void WorkshopMaps::RenderBody()
 		const std::string reinstallId = !map.id.empty() ? map.id : (matchId[i] > 0 ? std::to_string(matchId[i]) : std::string());
 		if (!reinstallId.empty())
 		{
-			ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 275);
+			ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - textX - 275);
 			if (ImGui::SmallButton("Reinstall") && !busy) QueueReinstall(reinstallId, map.file);
 			if (ImGui::IsItemHovered())
 			{
@@ -2881,7 +3033,7 @@ void WorkshopMaps::RenderBody()
 					ImGui::SetTooltip("Download a fresh copy of map %s and replace this one.", reinstallId.c_str());
 			}
 		}
-		ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 195);
+		ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - textX - 195);
 		if (favorite) ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
 		const bool toggled = ImGui::SmallButton(favorite ? "Favorited" : "Favorite");
 		if (favorite) ImGui::PopStyleColor();
@@ -2890,7 +3042,7 @@ void WorkshopMaps::RenderBody()
 			if (favorite) favorites_.erase(key); else favorites_.insert(key);
 			SaveState();
 		}
-		ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 110);
+		ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - textX - 110);
 		if (confirmDeletePath_ == key)
 		{
 			if (ImGui::SmallButton("Yes, delete"))
@@ -2912,8 +3064,13 @@ void WorkshopMaps::RenderBody()
 		}
 		else if (ImGui::SmallButton("Delete"))
 			confirmDeletePath_ = key;
+		// Second line: who made it and what kind of map it is, or the file name when the Browse list doesn't know it.
+		ImGui::TextDisabled("%s", (pic ? pic->info : map.file.filename().string()).c_str());
+		ImGui::EndGroup();
+		ImGui::Separator();
 		ImGui::PopID();
 	}
+	if (!anyThumbHovered) hoverId_ = 0;
 	ImGui::EndChild();
 
 	// ---- Known troublemaker ----
