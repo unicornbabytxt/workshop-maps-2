@@ -104,7 +104,7 @@ private:
 	void RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy);
 	void LoadCatalog(bool force);
 	std::shared_ptr<ImageWrapper> GetThumb(const CatalogEntry& entry, bool mayDownload);
-	void CheckForUpdate();
+	void CheckForUpdate(bool manual = false);
 	void InstallUpdate();
 	void SetStatus(const std::string& text, bool isError = false);
 
@@ -147,6 +147,8 @@ private:
 	std::atomic<int> catalogVersion_{ 0 };
 	std::atomic<int> catalogState_{ 0 };              // 0 not loaded, 1 loading, 2 ready, 3 couldn't load
 	std::atomic<int> latestBuild_{ 0 };
+	std::atomic<int> updateCheck_{ 0 };               // the Check for updates button: 0 not pressed, 1 checking, 2 got an answer, 3 couldn't check
+	int friendsRole_ = 0;                             // Play with Friends: 0 hosting, 1 joining
 	std::atomic<bool> updating_{ false };
 	std::atomic<bool> updated_{ false };
 	std::string joinBuf_;
