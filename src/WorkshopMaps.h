@@ -169,6 +169,7 @@ private:
 	std::atomic<bool> updating_{ false };
 	std::atomic<bool> updated_{ false };
 	std::string joinBuf_;
+	std::string joinPassword_;         // only needed when the host has an old private match password saved
 	std::string shareIp_;              // guarded by mutex_ when written off the UI thread
 
 	std::mutex mutex_;                 // guards everything below

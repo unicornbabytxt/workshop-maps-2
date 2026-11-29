@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.2", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.3", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -1407,7 +1407,8 @@ void WorkshopMaps::FindLocalGames()
 					game.mapName = parts[2].empty() ? "a workshop map" : parts[2];
 					game.host = parts[3].empty() ? "Someone" : parts[3];
 					bool seen = false;
-					for (const FoundGame& g : games) if (g.address == game.address) seen = true;
+					for (const FoundGame& g : games)
+						if (g.address == game.address || (g.host == game.host && g.mapName == game.mapName && g.mapId == game.mapId)) seen = true;
 					if (!seen) games.push_back(game);
 				}
 			}
@@ -1464,7 +1465,12 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw)
 			return;
 		}
 	}
-	std::string command = "start " + code + "/?Lan?Password=";
+	// Rocket League protects a hosted game with whatever password the host last used for a private match.
+	// Nearly always that's nothing, but when it isn't, the friend has to send the same one.
+	std::string password;
+	for (unsigned char c : Trim(joinPassword_))
+		if (c > 32 && c < 127 && c != '?' && c != '/' && c != '\\' && c != '#' && c != '"' && password.size() < 32) password += (char)c;
+	std::string command = "start " + code + "/?Lan?Password=" + password;
 	beaconOn_ = false;   // joining someone else, so this PC isn't a host any more
 	gameWrapper->Execute([this, command](GameWrapper*) {
 		++freeRoamGen_;
@@ -2245,6 +2251,15 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		if (PrimaryButton("Join") || enter) JoinGame(joinBuf_);
 		ImGui::TextWrapped("Wait until the host is in the map, then hit Join. If you don't have the map, the plugin installs it first, then you hit Join again. "
 			"If joining fails right after an install, restart Rocket League once and try again.");
+
+		SectionTitle("GOT \"PASSWORD DOES NOT MATCH\"?");
+		ImGui::TextWrapped("That means you reached the host, so the hard part works. The host's game still has a password saved from an old private match. "
+			"Two ways to fix it:");
+		ImGui::BulletText("Best: the host clears it once (the steps are on their hosting screen).");
+		ImGui::BulletText("Or the host tells you that old password and you type it here, then Join again:");
+		ImGui::PushItemWidth(200);
+		ImGui::InputTextWithHint("##joinpw", "Host's old password", &joinPassword_);
+		ImGui::PopItemWidth();
 		return;
 	}
 
@@ -2396,6 +2411,16 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::SameLine();
 		ImGui::TextDisabled("You go first. Once you're in the map, your friends hit Join.");
 		ImGui::TextWrapped("Friends on your network (same house, or the same Radmin network) don't even need the code. They pick \"I'm joining\" and hit \"Find games on my network\".");
+	}
+	if (ImGui::TreeNode("Friends get \"Password does not match\"?"))
+	{
+		ImGui::TextWrapped("Good news first: that means they reached you. Rocket League is reusing a password from an old private match of yours. Clear it once:");
+		ImGui::BulletText("Leave this game and go to Play, then Custom Games.");
+		ImGui::BulletText("Start creating a private or local match and empty the Password box.");
+		ImGui::BulletText("Create the match, then leave it.");
+		ImGui::BulletText("Come back here and host again.");
+		ImGui::TextWrapped("Or skip all that and just tell your friends the old password. They can type it on their joining screen.");
+		ImGui::TreePop();
 	}
 }
 
