@@ -72,7 +72,7 @@ Hosting:
 3. Hit Copy code and send it to your friends. Copy invite is the same code plus setup steps for friends who don't have the plugin yet.
 4. Hit Host this map. You go first, then your friends join.
 
-Free roam (step 2) turns the clock off, gives everyone unlimited boost and stops goals from pausing play, for running rings and obstacle maps together. It replaces the game mode choice. Step 2 also has a search box for picking the map. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
+Free roam (step 2) turns the clock off, gives everyone unlimited boost and stops goals from pausing play, for running rings and obstacle maps together. It replaces the game mode choice. Under it there's an experimental "Online Free Play rules" switch, which starts the hosted game with the same settings Rocket League's own Online Free Play uses. Step 2 also has a search box for picking the map. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
 
 Joining, the easy way: once the host is in the map, hit "Find games on my network" and then Join next to their game. This works when you're on the same router as the host, or in the same Radmin network. No code needed.
 

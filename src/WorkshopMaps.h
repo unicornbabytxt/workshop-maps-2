@@ -148,6 +148,7 @@ private:
 	int hostPlayers_ = 8;
 	bool ringCompare_ = false;         // draw our ring in pink on normal arenas too, to line it up against the game's
 	bool hostFreeRoam_ = false;        // host with no clock and unlimited boost
+	bool hostOnlineFreeplay_ = false;  // free roam, but started with the settings the game's own Online Free Play uses
 	int freeRoamGen_ = 0;              // bumped to stop an older free roam loop (game thread only)
 	std::string freeRoamMap_;          // the map free roam is running on
 	bool freeplayMode_ = false;
