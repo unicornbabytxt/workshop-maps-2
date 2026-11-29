@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.8.1", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -1748,8 +1748,76 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 		out = canvas.ProjectF(point);
 		return true;
 	};
+
+	// The ring is painted on top of the picture, so left alone it would show straight through the ball and the
+	// cars. The real ring is on the floor and they cover it. So work out which bits are hidden behind the ball or
+	// a car from where the camera is, and leave those bits out.
+	struct CarBox { Vector center, ahead, right, up; };
+	std::vector<CarBox> carBoxes;
+	{
+		const float unit = 3.14159265f / 32768.f;   // the game counts a full turn as 65536
+		ArrayWrapper<CarWrapper> cars = server.GetCars();
+		for (int i = 0; i < cars.Count() && i < 16; ++i)
+		{
+			CarWrapper other = cars.Get(i);
+			if (other.IsNull()) continue;
+			const Rotator r = other.GetRotation();
+			const float sp = std::sin(r.Pitch * unit), cp = std::cos(r.Pitch * unit);
+			const float sy = std::sin(r.Yaw * unit), cy = std::cos(r.Yaw * unit);
+			const float sr = std::sin(r.Roll * unit), cr = std::cos(r.Roll * unit);
+			CarBox box;
+			box.center = other.GetLocation();
+			box.ahead = Vector(cp * cy, cp * sy, sp);
+			box.right = Vector(sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp);
+			box.up = Vector(-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp);
+			carBoxes.push_back(box);
+		}
+	}
+	// Rough size of a car body around its middle: a bit longer in front than behind, and taller above than below.
+	const float boxMin[3] = { -58.f, -40.f, -18.f }, boxMax[3] = { 68.f, 40.f, 24.f };
+	const float ballBlock = radius * 0.97f;
+	const auto dot = [](const Vector& a, const Vector& b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; };
+	const auto hidden = [&](const Vector& point) -> bool {
+		const Vector sight(point.X - camLoc.X, point.Y - camLoc.Y, point.Z - camLoc.Z);   // camera to the spot on the floor
+		const float length2 = dot(sight, sight);
+		if (length2 < 1.f) return false;
+
+		// The ball: how close does the line of sight pass to its middle?
+		const Vector toBall(ballLoc.X - camLoc.X, ballLoc.Y - camLoc.Y, ballLoc.Z - camLoc.Z);
+		const float along = std::clamp(dot(toBall, sight) / length2, 0.f, 1.f);
+		const Vector miss(toBall.X - sight.X * along, toBall.Y - sight.Y * along, toBall.Z - sight.Z * along);
+		if (dot(miss, miss) < ballBlock * ballBlock) return true;
+
+		// Each car: does the line of sight cut through its box?
+		for (const CarBox& box : carBoxes)
+		{
+			const Vector fromCam(camLoc.X - box.center.X, camLoc.Y - box.center.Y, camLoc.Z - box.center.Z);
+			const float start[3] = { dot(fromCam, box.ahead), dot(fromCam, box.right), dot(fromCam, box.up) };
+			const float step[3] = { dot(sight, box.ahead), dot(sight, box.right), dot(sight, box.up) };
+			float enter = 0.f, leave = 1.f;
+			bool cuts = true;
+			for (int axis = 0; axis < 3 && cuts; ++axis)
+			{
+				if (std::fabs(step[axis]) < 0.0001f)
+				{
+					if (start[axis] < boxMin[axis] || start[axis] > boxMax[axis]) cuts = false;
+					continue;
+				}
+				float t0 = (boxMin[axis] - start[axis]) / step[axis], t1 = (boxMax[axis] - start[axis]) / step[axis];
+				if (t0 > t1) std::swap(t0, t1);
+				enter = (std::max)(enter, t0);
+				leave = (std::min)(leave, t1);
+				if (enter > leave) cuts = false;
+			}
+			if (cuts) return true;
+		}
+		return false;
+	};
+
 	// Fills the piece of floor between two edges, each given as a start and end point.
 	const auto fillStrip = [&](float ax0, float ay0, float ax1, float ay1, float bx0, float by0, float bx1, float by1) {
+		const float midX = (ax0 + ax1 + bx0 + bx1) * 0.25f, midY = (ay0 + ay1 + by0 + by1) * 0.25f;
+		if (hidden(Vector(ballLoc.X + midX * radius, ballLoc.Y + midY * radius, floorZ))) return;
 		Vector2F a0{ 0.f, 0.f }, a1{ 0.f, 0.f }, b0{ 0.f, 0.f }, b1{ 0.f, 0.f };
 		if (!toScreen(ax0, ay0, a0) || !toScreen(ax1, ay1, a1) || !toScreen(bx0, by0, b0) || !toScreen(bx1, by1, b1)) return;
 		canvas.FillTriangle(a0, b0, b1);
@@ -1764,7 +1832,7 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 	const float degrees = 3.14159265f / 180.f;
 
 	// Outer ring: thin and always the same size.
-	const int outerSegments = 48;
+	const int outerSegments = 96;   // small pieces, so the edge where the ball or a car covers it looks clean
 	for (int i = 0; i < outerSegments; ++i)
 	{
 		const float a0 = 360.f * (float)i / outerSegments * degrees, a1 = 360.f * (float)(i + 1) / outerSegments * degrees;
@@ -1779,7 +1847,7 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 	const float outerTrim = std::asin(slit / bandOuter) / degrees;
 	const bool hollow = bandInner > slit * 1.6f;
 	const float innerTrim = hollow ? std::asin(slit / bandInner) / degrees : 0.f;
-	const int pieceSegments = 10;
+	const int pieceSegments = 20;
 	for (int piece = 0; piece < 4; ++piece)
 	{
 		const float base = 90.f * (float)piece;
