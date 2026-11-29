@@ -72,6 +72,8 @@ Joining:
 1. Join the host's network in Radmin VPN.
 2. Paste the host's code and hit Join. The plugin installs the map first if you don't have it.
 
+Playing with someone in the same house on the same router? No Radmin needed. The plugin shows your address at home under step 1, and that goes in your code.
+
 Not using Radmin? Under step 1 on the hosting side, open "Use your router instead", hit Find my IP and "Open my router port automatically", or forward UDP port 7777 to the host PC.
 
 ## Notes

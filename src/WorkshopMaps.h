@@ -163,6 +163,7 @@ private:
 	std::set<int> thumbFailed_;                                 // pictures that wouldn't download, so we don't keep retrying
 	std::vector<std::filesystem::path> textureDupes_;           // texture files that exist outside the main game folder
 	std::map<std::string, int> matchReady_;                     // map file -> 0 checking, 1 built for matches, 2 not
+	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
 	std::vector<std::pair<std::string, std::string>> vlans_;    // virtual LAN app name, this PC's address in it
 	std::string status_;
 	bool statusIsError_ = false;

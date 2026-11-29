@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <cwctype>
 #include <fstream>
@@ -1114,7 +1115,8 @@ void WorkshopMaps::RefreshVlans()
 	std::vector<std::pair<std::string, std::string>> found;
 	ULONG size = 16 * 1024;
 	std::vector<unsigned char> buffer(size);
-	const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+	const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+	std::string local;
 	ULONG result = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
 	if (result == ERROR_BUFFER_OVERFLOW)
 	{
@@ -1133,20 +1135,32 @@ void WorkshopMaps::RefreshVlans()
 			else if (text.find(L"zerotier") != std::wstring::npos) label = "ZeroTier";
 			else if (text.find(L"tailscale") != std::wstring::npos) label = "Tailscale";
 			else if (text.find(L"hamachi") != std::wstring::npos) label = "Hamachi";
-			if (!label) continue;
+			// Anything else that's a real connection to a router (it has a gateway) is the home network.
+			const bool homeNetwork = !label && a->IfType != IF_TYPE_SOFTWARE_LOOPBACK && a->FirstGatewayAddress != nullptr;
+			if (!label && !homeNetwork) continue;
 			for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next)
 			{
 				sockaddr* sa = u->Address.lpSockaddr;
 				if (!sa || sa->sa_family != AF_INET) continue;
 				char ip[64] = {};
-				if (inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(sa)->sin_addr, ip, sizeof(ip)))
-					found.push_back({ label, ip });
+				if (!inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(sa)->sin_addr, ip, sizeof(ip))) break;
+				if (label) found.push_back({ label, ip });
+				else
+				{
+					// Only the address ranges home routers hand out: 192.168.x.x, 10.x.x.x and 172.16 to 172.31.
+					const std::string text = ip;
+					int second = 0;
+					if (text.rfind("172.", 0) == 0) second = std::atoi(text.c_str() + 4);
+					const bool isPrivate = text.rfind("192.168.", 0) == 0 || text.rfind("10.", 0) == 0 || (second >= 16 && second <= 31);
+					if (isPrivate && local.empty()) local = text;
+				}
 				break;
 			}
 		}
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	vlans_ = std::move(found);
+	localIp_ = local;
 }
 
 // Hosting runs the map as a real match, and match mode needs the map's center-field marker for kickoffs,
@@ -1895,12 +1909,14 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	ImGui::Separator();
 
 	std::vector<std::pair<std::string, std::string>> vlans;
-	std::string ip;
+	std::string ip, localIp;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		vlans = vlans_;
-		// A virtual LAN address is the one friends can reach, so use it without being asked.
-		if (Trim(shareIp_).empty() && !vlans.empty()) shareIp_ = vlans[0].second;
+		localIp = localIp_;
+		// Pick an address without being asked: a virtual LAN one if there is one, since friends anywhere can
+		// reach it, otherwise the home network one.
+		if (Trim(shareIp_).empty()) shareIp_ = !vlans.empty() ? vlans[0].second : localIp;
 		ip = shareIp_;
 	}
 
@@ -1908,6 +1924,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	if (friendsRole_ == 1)
 	{
 		SectionTitle("STEP 1: GET ON THE SAME NETWORK AS THE HOST");
+		ImGui::TextWrapped("In the same house and on the same router as the host? You're already there. Skip to step 2.");
 		if (vlans.empty())
 		{
 			ImGui::TextWrapped("Install the free Radmin VPN app and join the host's network in it. The host gives you the network name and password. "
@@ -1946,8 +1963,8 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	SectionTitle("STEP 1: GET EVERYONE ON THE SAME NETWORK");
 	if (vlans.empty())
 	{
-		ImGui::TextWrapped("Easiest way, no router work: everybody installs the free Radmin VPN app. You create a network in it and give your friends "
-			"the network name and password so they can join it. Then hit Check again.");
+		ImGui::TextWrapped("For friends in other houses, the easiest way with no router work: everybody installs the free Radmin VPN app. You create a network in it "
+			"and give your friends the network name and password so they can join it. Then hit Check again.");
 		if (ImGui::Button("Get Radmin VPN (opens browser)"))
 			ShellExecuteA(nullptr, "open", kRadminUrl, nullptr, nullptr, SW_SHOWNORMAL);
 		ImGui::SameLine();
@@ -1969,6 +1986,20 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 			ImGui::PopID();
 		}
 		ImGui::TextWrapped("Your friends join your network inside that app. Nobody touches a router. You don't type this address anywhere, it's already in your code below.");
+	}
+	if (!localIp.empty())
+	{
+		ImGui::Spacing();
+		ImGui::Text("Same house, same router? Your address at home: %s", localIp.c_str());
+		ImGui::SameLine();
+		if (Trim(ip) == localIp) ImGui::TextColored(kGood, "In use");
+		else if (ImGui::SmallButton("Use this address##home"))
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			shareIp_ = localIp;
+		}
+		ImGui::TextWrapped("Works for anyone on the same router as you, with nothing extra to install. It won't reach friends in another house. "
+			"If Windows asks to let Rocket League through the firewall, say yes.");
 	}
 	if (ImGui::TreeNode("Not using Radmin? Use your router instead"))
 	{
