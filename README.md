@@ -78,6 +78,10 @@ Playing with someone in the same house on the same router? No Radmin needed. The
 
 Not using Radmin? Under step 1 on the hosting side, open "Use your router instead", hit Find my IP and "Open my router port automatically", or forward UDP port 7777 to the host PC.
 
+### "Password does not match"
+
+If a friend sees this when joining, the connection itself worked. Rocket League protects a hosted game with the password from the host's last private match. The host clears it once: Play, Custom Games, start creating a private or local match with the Password box empty, create it, leave, and host again. Or the host tells friends the old password and they type it on the joining screen.
+
 ## Notes
 
 - Two copies of the same map in the maps folder can crash the game. The plugin flags duplicates and has a one click cleanup that moves the extra copies to a backup folder.
