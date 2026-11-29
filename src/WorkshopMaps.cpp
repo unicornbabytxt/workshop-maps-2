@@ -1248,10 +1248,12 @@ void WorkshopMaps::HostGame(const MapEntry& map)
 	std::string arena = map.file.string();
 	std::replace(arena.begin(), arena.end(), '/', '\\');
 	int players = std::clamp(hostPlayers_, 2, 8) & ~1;
-	std::string command = "open " + arena + "?Playtest?game=" + kModeClasses[hostMode_] +
-		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) +
-		"?NumPublicConnections=10?NumOpenPublicConnections=10?Lan?Listen";
 	const bool freeRoam = hostFreeRoam_;
+	// Free roam can't be a real Free Play session, because those are one player only. It runs on the plain
+	// mode with the match rules switched off instead, starting with the game's own unlimited boost setting.
+	std::string command = "open " + arena + "?Playtest?game=" + kModeClasses[freeRoam ? 0 : hostMode_] +
+		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) + (freeRoam ? ",UnlimitedBooster" : "") +
+		"?NumPublicConnections=10?NumOpenPublicConnections=10?Lan?Listen";
 	const std::string mapId = map.id, mapName = map.name;
 	gameWrapper->Execute([this, command, freeRoam, mapId, mapName](GameWrapper*) {
 		const int generation = ++freeRoamGen_;   // stops the loop left over from an earlier hosted game
@@ -1305,7 +1307,8 @@ void WorkshopMaps::HostTick(int generation, int waited, bool freeRoam)
 		}
 		if (freeRoam)
 		{
-			server.SetbUnlimitedTime(1);
+			server.SetbUnlimitedTime(1);       // no clock
+			server.SetbDisableGoalDelay(1);    // a ball in a goal doesn't stop play for a replay and a new kickoff
 			ArrayWrapper<CarWrapper> cars = server.GetCars();
 			for (int i = 0; i < cars.Count(); ++i)
 			{
@@ -2390,22 +2393,36 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 
 	SectionTitle("STEP 2: PICK THE MAP");
 	ImGui::PushItemWidth(300);
+	// Typing here narrows the list and jumps straight to the first map that fits.
+	const bool typed = ImGui::InputTextWithHint("##hostsearch", "Search your maps", &hostFilter_);
+	const std::string hostFilter = Lower(Trim(hostFilter_));
+	if (typed && !hostFilter.empty())
+		for (int i = 0; i < (int)maps.size(); ++i)
+			if (Lower(maps[i].name).find(hostFilter) != std::string::npos) { hostMap_ = i; break; }
 	if (ImGui::BeginCombo("Map", maps[hostMap_].name.c_str()))
 	{
+		int listed = 0;
 		for (int i = 0; i < (int)maps.size(); ++i)
 		{
+			if (!hostFilter.empty() && Lower(maps[i].name).find(hostFilter) == std::string::npos) continue;
+			++listed;
 			ImGui::PushID(i);
 			if (ImGui::Selectable(maps[i].name.c_str(), i == hostMap_)) hostMap_ = i;
 			ImGui::PopID();
 		}
+		if (listed == 0) ImGui::TextDisabled("No map matches that search.");
 		ImGui::EndCombo();
 	}
-	ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
-	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
-	ImGui::PopItemWidth();
 	if (ToggleButton("Free roam", hostFreeRoam_)) hostFreeRoam_ = !hostFreeRoam_;
 	ImGui::SameLine();
-	ImGui::TextDisabled("No clock, unlimited boost for everyone. For rings and obstacle maps.");
+	ImGui::TextDisabled("For rings and obstacle maps with friends.");
+	if (hostFreeRoam_)
+		ImGui::TextWrapped("Game mode: Free roam. No clock, unlimited boost for everyone, and a goal doesn't stop play. "
+			"It still opens with one kickoff countdown, because the game only lets other players into a match.");
+	else
+		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
+	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
+	ImGui::PopItemWidth();
 
 	SectionTitle("STEP 3: SEND YOUR FRIENDS THIS CODE");
 	if (Trim(ip).empty())

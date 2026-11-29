@@ -144,6 +144,7 @@ private:
 	std::string crashMap_;                            // map that was loaded when it crashed
 	int hostMap_ = 0;
 	int hostMode_ = 0;
+	std::string hostFilter_;           // search box over the host map picker
 	int hostPlayers_ = 8;
 	bool ringCompare_ = false;         // draw our ring in pink on normal arenas too, to line it up against the game's
 	bool hostFreeRoam_ = false;        // host with no clock and unlimited boost
