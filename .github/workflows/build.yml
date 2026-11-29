@@ -4,8 +4,9 @@ on:
   push:
     branches: [main]
     # Updating only the Browse tab's map list shouldn't ship a new build to everyone.
-    paths-ignore: ['data/**']
+    paths-ignore: ['data/**', 'relay/**', '.github/workflows/relay.yml']
   pull_request:
+    paths-ignore: ['data/**', 'relay/**', '.github/workflows/relay.yml']
   workflow_dispatch:
 
 permissions:

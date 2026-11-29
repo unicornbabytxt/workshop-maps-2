@@ -1,0 +1,57 @@
+name: Relay server
+
+# Tests the room relay whenever it changes. On main it also publishes the build that relay servers pick up.
+on:
+  push:
+    paths: ['relay/**', '.github/workflows/relay.yml']
+  pull_request:
+    paths: ['relay/**', '.github/workflows/relay.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Test
+        run: go vet ./... && go test -race -count=1 ./...
+      - name: Build
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o wm2-relay-linux-amd64 .
+          sha256sum wm2-relay-linux-amd64 > wm2-relay-linux-amd64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wm2-relay-linux-amd64
+          path: |
+            relay/wm2-relay-linux-amd64
+            relay/wm2-relay-linux-amd64.sha256
+
+  # Relay servers check this release every hour and update themselves once no rooms are open.
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wm2-relay-linux-amd64
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view relay >/dev/null 2>&1 || gh release create relay --latest=false --title "Room relay server" --notes "The server behind Play with friends. Relay servers download this by themselves, there's nothing here to install by hand."
+          gh release upload relay wm2-relay-linux-amd64 --clobber
+          gh release upload relay wm2-relay-linux-amd64.sha256 --clobber
