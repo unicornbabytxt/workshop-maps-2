@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.1", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -1252,7 +1252,10 @@ void WorkshopMaps::HostGame(const MapEntry& map)
 	// Free roam can't be a real Free Play session, because those are one player only. It runs on the plain
 	// mode with the match rules switched off instead, starting with the game's own unlimited boost setting.
 	std::string command = "open " + arena + "?Playtest?game=" + kModeClasses[freeRoam ? 0 : hostMode_] +
-		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) + (freeRoam ? ",UnlimitedBooster" : "") +
+		"?GameTags=BotsNone,PlayerCount" + std::to_string(players) +
+		// The game's own Online Free Play is this same mode started with these two settings (read from the
+		// game's log of a real session). Whether a home-hosted game honors them is what the switch is there to test.
+		(!freeRoam ? "" : hostOnlineFreeplay_ ? ",UnlimitedBoosterOFP,ResetStandardOFP" : ",UnlimitedBooster") +
 		"?NumPublicConnections=10?NumOpenPublicConnections=10?Lan?Listen";
 	const std::string mapId = map.id, mapName = map.name;
 	gameWrapper->Execute([this, command, freeRoam, mapId, mapName](GameWrapper*) {
@@ -2417,8 +2420,15 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	ImGui::SameLine();
 	ImGui::TextDisabled("For rings and obstacle maps with friends.");
 	if (hostFreeRoam_)
+	{
 		ImGui::TextWrapped("Game mode: Free roam. No clock, unlimited boost for everyone, and a goal doesn't stop play. "
 			"It still opens with one kickoff countdown, because the game only lets other players into a match.");
+		if (ToggleButton("Online Free Play rules", hostOnlineFreeplay_)) hostOnlineFreeplay_ = !hostOnlineFreeplay_;
+		ImGui::SameLine();
+		ImGui::TextDisabled("Experimental. Starts the game the way Rocket League's own Online Free Play does.");
+		if (hostOnlineFreeplay_)
+			ImGui::TextWrapped("Untested with a home-hosted game. If it acts up or friends can't get in, turn this off and host again.");
+	}
 	else
 		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
 	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
