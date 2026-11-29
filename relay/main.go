@@ -10,8 +10,11 @@
 package main
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -28,7 +31,17 @@ func main() {
 	flag.IntVar(&cfg.MaxClients, "max-players", cfg.MaxClients, "most players that can join one room")
 	flag.IntVar(&cfg.RoomsPerIP, "rooms-per-ip", cfg.RoomsPerIP, "most rooms one address can have open")
 	flag.IntVar(&cfg.ClientRate, "rate", cfg.ClientRate, "bytes per second each player may send and receive")
+	roomsOpen := flag.Bool("rooms-open", false, "ask the relay already running on this machine how many rooms are open, print it and exit")
 	flag.Parse()
+
+	if *roomsOpen {
+		n, err := askRoomsOpen(cfg.ControlPort)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(n)
+		return
+	}
 
 	lo, hi, ok := strings.Cut(*ports, "-")
 	var err1, err2 error
@@ -56,4 +69,28 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	srv.Close()
+}
+
+// askRoomsOpen pings the relay on this machine. The updater uses it so a new version never restarts the
+// relay in the middle of somebody's game.
+func askRoomsOpen(port int) (int, error) {
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte(fmt.Sprintf("%-*s", minRequest, "WM2R|PING|local"))); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return 0, err
+	}
+	f := strings.Split(string(buf[:n]), "|")
+	if len(f) < 5 || f[1] != "PONG" {
+		return 0, errors.New("the relay gave an answer that makes no sense")
+	}
+	return strconv.Atoi(f[3])
 }
