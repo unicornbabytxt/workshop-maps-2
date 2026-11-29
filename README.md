@@ -68,7 +68,9 @@ Hosting:
 
 Free roam (step 2) turns the clock off and keeps everyone's boost full, for running rings and obstacle maps together. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
 
-Joining:
+Joining, the easy way: once the host is in the map, hit "Find games on my network" and then Join next to their game. This works when you're on the same router as the host, or in the same Radmin network. No code needed.
+
+Joining with a code:
 1. Join the host's network in Radmin VPN.
 2. Paste the host's code and hit Join. The plugin installs the map first if you don't have it.
 
