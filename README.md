@@ -28,6 +28,12 @@ The Browse tab lists the maps from bakkesplugins.com right inside the game. Sear
 
 The list is a file in this repo (`data/maps.tsv`), so it can be refreshed without a new plugin build. `data/maps.json` is the source and `tools/build_index.py` turns it into the compact file the plugin downloads.
 
+## Reinstalling maps through the plugin
+
+Every map in My Maps has a Reinstall button when the plugin knows where to get it. It downloads a fresh copy from bakkesplugins and moves the old copy to the backup folder.
+
+Maps you added by hand have no map number, so a friend's plugin can't download them when you host. The plugin spots those, matches them to the Browse list by name, and offers to reinstall them all in one go. After that, hosting one sends the map number in your code and friends get the map automatically.
+
 ## Free play mode
 
 Turn on "Free play mode" above the map list and maps load as Free Play, with a ball and your normal free play bindings.
@@ -66,7 +72,7 @@ Hosting:
 3. Hit Copy code and send it to your friends. Copy invite is the same code plus setup steps for friends who don't have the plugin yet.
 4. Hit Host this map. You go first, then your friends join.
 
-Free roam (step 2) turns the clock off and keeps everyone's boost full, for running rings and obstacle maps together. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
+Free roam (step 2) turns the clock off, gives everyone unlimited boost and stops goals from pausing play, for running rings and obstacle maps together. It replaces the game mode choice. Step 2 also has a search box for picking the map. Maps that aren't built for matches can still crash when hosted, and the plugin warns you before you start one.
 
 Joining, the easy way: once the host is in the map, hit "Find games on my network" and then Join next to their game. This works when you're on the same router as the host, or in the same Radmin network. No code needed.
 
