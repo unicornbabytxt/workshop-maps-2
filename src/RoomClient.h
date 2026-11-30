@@ -36,6 +36,7 @@ struct PublicRoom
 	std::string mapName;
 	std::string hostName;
 	std::string region;
+	RelayServer relay;      // the server this room is on. Joining asks that one, not all of them
 	int players = 0;
 	int maxPlayers = 0;
 };

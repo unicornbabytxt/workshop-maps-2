@@ -60,7 +60,7 @@ When a newer build is out, an "Update now" button shows at the top of the plugin
 
 ## Workshop textures
 
-Most maps need the shared workshop textures or they look black or pink. The plugin checks for them every time it opens. If they're missing, hit "Install textures" and the plugin downloads the pack from bakkesplugins.com and puts the files in place. If that can't reach the site, hit "Download in browser", grab the zip, and the plugin installs it from your Downloads folder by itself. Either way it only copies the known texture files, and only the ones you're missing. It also spots texture files that ended up in the wrong folder (the cause of "Ambiguous package name" popups) and fixes them in one click.
+Most maps need the shared workshop textures or they look black or pink. The plugin checks for them every time it opens. If they're missing, hit "Install textures" and the plugin downloads the pack from bakkesplugins.com and puts the files in place. If that can't reach the site, hit "Download in browser" and grab the zip. For the next 20 minutes the plugin watches your Downloads folder and installs it when it lands. It only does that after you press the button. Either way it only copies the known texture files, and only the ones you're missing. It also spots texture files that ended up in the wrong folder (the cause of "Ambiguous package name" popups) and fixes them in one click.
 
 ## Play with friends
 
@@ -72,7 +72,9 @@ Nobody installs anything extra and nobody touches a router.
 
 Hosting: pick the map, hit "Host with a room code", and you get a 5 digit code. Send it to your friends. Turn on "Public room" first if you want the room to show up in everyone's room list. Leaving the map or hitting Close room ends the room.
 
-Joining: once the host is in the map, type their code and hit Join, or hit "Show public rooms" and pick one. The plugin installs the map first if you don't have it.
+Joining: once the host is in the map, type their code and hit Join, or hit "Show public rooms" and pick one. If you don't have the map, the plugin installs it and then joins by itself.
+
+A room that isn't public is not listed anywhere, and each person needs the code to get in. The match runs on the host's PC, so it ends for everyone when the host leaves.
 
 How it works: the match still runs on the host's PC. A small relay server passes the game's traffic between the host and their friends, so nobody has to open a port. The relay sees players' IP addresses, the same as any game server would. It doesn't log them and keeps nothing on disk. Its code is in the `relay` folder.
 
@@ -104,6 +106,8 @@ If a friend sees this when joining, the connection itself worked. Rocket League 
 
 ## Notes
 
+- Installing over a map you already have keeps the old copy until the new one has unpacked properly, then moves the old one to `bakkesmod/data/workshopmaps/duplicates_backup`. One earlier copy of each map is kept there.
+- Deleting a map only wipes folders the plugin made. A folder it didn't make is moved to that backup folder, in case other files were in it.
 - Two copies of the same map in the maps folder can crash the game. The plugin flags duplicates and has a one click cleanup that moves the extra copies to a backup folder.
 - Workshop maps only work with anti-cheat disabled, which means offline/private play. That is how Rocket League is set up, not something this plugin changes.
 - Some maps need the workshop textures pack in `CookedPCConsole` or they look blank/pink.

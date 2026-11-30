@@ -4,13 +4,19 @@ on:
   push:
     branches: [main]
     # Updating only the Browse tab's map list shouldn't ship a new build to everyone.
-    paths-ignore: ['data/**', 'relay/**', '.github/workflows/relay.yml']
+    paths-ignore: ['data/**', 'relay/**', 'tests/**', '.github/workflows/relay.yml']
   pull_request:
-    paths-ignore: ['data/**', 'relay/**', '.github/workflows/relay.yml']
+    paths-ignore: ['data/**', 'relay/**', 'tests/**', '.github/workflows/relay.yml']
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# One build of main at a time, in the order the changes landed. Without this, two quick merges could finish
+# out of order and leave the older build as the one players download.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -18,8 +24,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A fixed copy of the SDK, so the same source always builds the same plugin.
       - name: Get BakkesMod SDK
-        run: git clone --depth 1 https://github.com/bakkesmodorg/BakkesModSDK.git BakkesModSDK
+        shell: bash
+        run: |
+          git init -q BakkesModSDK
+          cd BakkesModSDK
+          git remote add origin https://github.com/bakkesmodorg/BakkesModSDK.git
+          git fetch -q --depth 1 origin 479e8f571cf554b25f4eeb64d611dec4133edcaf
+          git checkout -q FETCH_HEAD
 
       - name: Configure
         run: cmake -S . -B build -A x64 -DWM_BUILD=${{ github.run_number }}
@@ -41,9 +54,10 @@ jobs:
           New-Item -ItemType Directory -Force pkg/plugins | Out-Null
           Copy-Item build/Release/WorkshopMaps2.dll pkg/plugins/
           Compress-Archive -Path pkg/plugins -DestinationPath WorkshopMaps2.zip -Force
+          # Clearing out the previous release is allowed to fail (there's none the first time). Making the new one isn't.
           gh release delete latest --yes --cleanup-tag 2>$null
           gh release create latest build/Release/WorkshopMaps2.dll WorkshopMaps2.zip --title "Workshop Maps 2.0 (build ${{ github.run_number }})" --notes "Download WorkshopMaps2.dll and follow the README to install."
-          exit 0
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed." }
 
       # The plugin's Update button reads these two files from the dist branch.
       - name: Publish to dist branch

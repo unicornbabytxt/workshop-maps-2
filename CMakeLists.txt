@@ -24,4 +24,9 @@ target_compile_definitions(WorkshopMaps PRIVATE UNICODE _UNICODE NOMINMAX WIN32_
 target_compile_options(WorkshopMaps PRIVATE /utf-8 /MP)
 set_target_properties(WorkshopMaps PROPERTIES OUTPUT_NAME "WorkshopMaps2")
 set(WM_BUILD "0" CACHE STRING "Build number, set by CI")
+# Stores that review every update (bakkesplugins.com) get a build that never downloads a newer copy of itself.
+option(WM_NO_SELF_UPDATE "Leave out the self-updater" OFF)
+if(WM_NO_SELF_UPDATE)
+    target_compile_definitions(WorkshopMaps PRIVATE WM_NO_SELF_UPDATE)
+endif()
 target_compile_definitions(WorkshopMaps PRIVATE WM_BUILD=${WM_BUILD})

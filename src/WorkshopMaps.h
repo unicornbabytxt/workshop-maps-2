@@ -100,7 +100,7 @@ private:
 	void InstallFromInput(std::string input);
 	void FetchPage(std::string id, int attempt);
 	void DownloadZip(std::string id, std::string title, std::string url);
-	bool InstallZip(const std::filesystem::path& zip, const std::string& folderName, std::string& error);
+	bool InstallZip(const std::filesystem::path& zip, const std::string& folderName, std::string& error, std::filesystem::path* installedFolder = nullptr);
 	void LoadMap(const MapEntry& map);
 	void EnsureAutoload();
 	std::filesystem::path BackupDir();
@@ -122,10 +122,11 @@ private:
 	void RenderJoinPasswordHelp();
 	void LoadRelays();
 	void StartRoom(const MapEntry& map);
-	void JoinRoom(const std::string& code);
+	void JoinRoom(const std::string& code, std::vector<RelayServer> only = {});
+	void ResolveHostMap(const std::vector<MapEntry>& maps);
 	void RefreshPublicRooms();
 	void HostGame(const MapEntry& map);
-	void JoinGame(const std::string& code);
+	void JoinGame(const std::string& code, const std::string& roomCode = "");
 	void FindPublicIp();
 	void TryOpenPort();
 	void SpawnBall();
@@ -219,6 +220,13 @@ private:
 	std::atomic<int> roomJoinState_{ 0 };             // looking a room code up: 0 idle, 1 looking, 2 didn't work
 	std::atomic<int> roomListState_{ 0 };             // public room list: 0 not asked, 1 asking, 2 got it, 3 couldn't reach the server
 	std::string joinPassword_;         // only needed when the host has an old private match password saved
+	std::string joinPasswordFor_;      // the host that password was sent to. It's dropped before joining anyone else
+	std::string resumeJoin_;           // a join that's waiting on a map install, picked back up when the install ends
+	std::string resumeRoom_;           // the room code that join came from, if it was a room
+	std::string resumeMapId_;
+	double resumeSince_ = 0;
+	std::string hostMapFile_;          // the map picked for hosting, by file, so it stays picked when the list re-sorts
+	bool roomIsPublic_ = false;        // what the open room was actually made as
 	std::string shareIp_;              // guarded by mutex_ when written off the UI thread
 
 	std::mutex mutex_;                 // guards everything below
@@ -237,6 +245,7 @@ private:
 	std::vector<RelayServer> relays_;                           // room servers, a built-in one until the list from GitHub arrives
 	std::string roomJoinError_;                                 // why the last room code didn't work
 	std::string pendingJoin_;                                   // a room was found, the UI thread connects to it on its next frame
+	std::string pendingJoinRoom_;                               // the room code that address belongs to
 	std::vector<PublicRoom> publicRooms_;                       // what the last look at the public room list turned up
 	std::vector<FoundGame> foundGames_;                         // games the last network search turned up
 	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
@@ -250,6 +259,9 @@ private:
 	std::atomic<bool> textureDownload_{ false };      // the textures zip is downloading
 	std::atomic<float> textureProgress_{ 0.f };
 	double lastTexturePoll_ = 0;
+	bool textureWatch_ = false;                       // "Download in browser" was pressed, so a new textures zip in Downloads is expected
+	double textureWatchSince_ = 0;
+	std::filesystem::file_time_type textureWatchFrom_{};   // only zips newer than this count
 	std::chrono::steady_clock::time_point lastUpdateCheck_{};
 	std::vector<std::filesystem::path> triedTextureZips_;
 	std::atomic<float> progress_{ 0.f };

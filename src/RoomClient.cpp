@@ -148,8 +148,11 @@ namespace
 
 	// Sends one question to every relay and collects the answers, quickest first. Stops early once every relay
 	// has answered, or as soon as one answer starts with `enough`. `keepGoing` lets a caller give up midway.
+	//
+	// `accept` lists how a real answer to this question can start. Anything else from a relay is ignored: it's
+	// a late answer to an earlier question, and taking it for this one's would report the wrong outcome.
 	std::vector<Answer> AskAll(sock_t sock, const std::vector<RelayServer>& relays, const std::string& question, size_t pad,
-		int waitMs, bool resend, const char* enough, const std::atomic<bool>* keepGoing = nullptr)
+		int waitMs, bool resend, const std::vector<std::string>& accept, const char* enough, const std::atomic<bool>* keepGoing = nullptr)
 	{
 		std::vector<sockaddr_in> addrs(relays.size());
 		std::vector<bool> valid(relays.size(), false), answered(relays.size(), false);
@@ -178,12 +181,16 @@ namespace
 			addrlen_t fromSize = sizeof(from);
 			const int got = (int)recvfrom(sock, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
 			if (got < 5 || std::memcmp(buffer, "WM2R|", 5) != 0) continue;
+			const std::string text = TrimRight(std::string(buffer, buffer + got));
+			bool expected = false;
+			for (const std::string& start : accept) if (text.rfind(start, 0) == 0) expected = true;
+			if (!expected) continue;
 			for (size_t i = 0; i < relays.size(); ++i)
 			{
 				if (!valid[i] || answered[i] || !SameAddr(from, addrs[i])) continue;
 				answered[i] = true;
 				--waitingOn;
-				answers.push_back({ i, TrimRight(std::string(buffer, buffer + got)) });
+				answers.push_back({ i, text });
 				if (enough && answers.back().text.rfind(enough, 0) == 0) return answers;
 				break;
 			}
@@ -196,6 +203,10 @@ namespace
 		std::random_device rd;
 		return std::to_string(rd() % 900000 + 100000);
 	}
+
+	const std::vector<std::string> kJoinAnswers{ "WM2R|GO|", "WM2R|NONE", "WM2R|BUSY", "WM2R|SLOW", "WM2R|OLD" };
+	const std::vector<std::string> kListAnswers{ "WM2R|ROOMS|", "WM2R|SLOW", "WM2R|OLD" };
+	const std::vector<std::string> kHostAnswers{ "WM2R|ROOM|", "WM2R|TRY|", "WM2R|FULL", "WM2R|SLOW", "WM2R|OLD" };
 
 	const char* kUnreachable = "Couldn't reach the room server. Check your internet and try again.";
 	const char* kTooOld = "This version of the plugin is too old for the room server. Update the plugin and try again.";
@@ -223,7 +234,7 @@ RoomTicket RoomLookup(const std::vector<RelayServer>& relays, const std::string&
 		ticket.error = kUnreachable;
 		return ticket;
 	}
-	const std::vector<Answer> answers = AskAll(sock, relays, std::string("WM2R|JOIN|") + kProto + "|" + code, kPad, 2500, true, "WM2R|GO|");
+	const std::vector<Answer> answers = AskAll(sock, relays, std::string("WM2R|JOIN|") + kProto + "|" + code, kPad, 2500, true, kJoinAnswers, "WM2R|GO|");
 	closesocket(sock);
 
 	bool busy = false, old = false, slow = false;
@@ -261,7 +272,7 @@ std::vector<PublicRoom> RoomList(const std::vector<RelayServer>& relays, bool& r
 	Net net;
 	sock_t sock = net.ok ? OpenUdp(false) : INVALID_SOCKET;
 	if (sock == INVALID_SOCKET) return rooms;
-	const std::vector<Answer> answers = AskAll(sock, relays, std::string("WM2R|LIST|") + kProto, kListPad, 2000, true, nullptr);
+	const std::vector<Answer> answers = AskAll(sock, relays, std::string("WM2R|LIST|") + kProto, kListPad, 2000, true, kListAnswers, nullptr);
 	closesocket(sock);
 
 	for (const Answer& a : answers)
@@ -282,6 +293,7 @@ std::vector<PublicRoom> RoomList(const std::vector<RelayServer>& relays, bool& r
 			room.hostName = Plain(f[4], 32);
 			room.mapName = Plain(f[5], 48);
 			room.region = Plain(relays[a.relay].name, 24);
+			room.relay = relays[a.relay];
 			rooms.push_back(room);
 		}
 	}
@@ -386,17 +398,27 @@ void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int
 		if (tunnel == INVALID_SOCKET) { Fail(kUnreachable); break; }
 
 		// 1. Ping every relay. They get asked for a room in the order they answer, so the nearest one wins.
-		const std::vector<Answer> pongs = AskAll(tunnel, relays, "WM2R|PING|" + Nonce(), 64, 1500, true, nullptr, &running_);
+		const std::string nonce = Nonce();
+		const std::vector<Answer> pongs = AskAll(tunnel, relays, "WM2R|PING|" + nonce, 64, 1500, true, { "WM2R|PONG|" + nonce + "|" }, nullptr, &running_);
 		if (!running_) break;
 		if (pongs.empty()) { Fail(kUnreachable); break; }
 
-		// 2. Ask for a room. Asked once per relay with a patient wait, because every ask that arrives makes a room.
+		// 2. Ask for a room. The relay first hands back a pass, which proves this PC really is at the address
+		// it's asking from, and then gives the room when the pass is sent back. Asking again with the same
+		// pass returns the same room, so that second ask is safe to repeat if an answer gets lost.
 		std::string problem = kUnreachable;
 		for (const Answer& pong : pongs)
 		{
-			if (pong.text.rfind("WM2R|PONG|", 0) != 0) continue;
 			const std::vector<RelayServer> one{ relays[pong.relay] };
-			const std::vector<Answer> reply = AskAll(tunnel, one, hostMessage, kPad, 3000, false, nullptr, &running_);
+			std::vector<Answer> reply = AskAll(tunnel, one, hostMessage + "|", kPad, 3000, false, kHostAnswers, nullptr, &running_);
+			for (int round = 0; round < 2 && running_ && !reply.empty() && reply[0].text.rfind("WM2R|TRY|", 0) == 0; ++round)
+			{
+				const std::string pass = reply[0].text.substr(9);
+				const bool passOk = !pass.empty() && pass.size() <= 64 &&
+					std::all_of(pass.begin(), pass.end(), [](unsigned char c) { return std::isalnum(c) != 0; });
+				if (!passOk) { reply.clear(); break; }
+				reply = AskAll(tunnel, one, hostMessage + "|" + pass, kPad, 3000, true, kHostAnswers, nullptr, &running_);
+			}
 			if (!running_) break;
 			if (reply.empty()) continue;
 			// WM2R|ROOM|code|port|token
@@ -420,7 +442,7 @@ void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int
 
 		// 3. Check in on the room's own port, then carry packets until told to stop.
 		const std::string checkIn = "WM2R|BIND|" + token;
-		char buffer[kMaxPacket + 3];
+		char buffer[kMaxPacket + 3 + 1];   // one spare byte, so a packet that's too long is seen as too long and dropped
 		auto lastBind = Clock::now() - std::chrono::seconds(10);
 		auto lastOk = Clock::now();
 		bool everOk = false;
@@ -456,8 +478,8 @@ void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int
 				if (!FD_ISSET(p.sock, &readable)) continue;
 				sockaddr_in from{};
 				addrlen_t fromSize = sizeof(from);
-				const int got = (int)recvfrom(p.sock, buffer + 3, kMaxPacket, 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
-				if (got <= 0 || !SameAddr(from, game)) continue;
+				const int got = (int)recvfrom(p.sock, buffer + 3, kMaxPacket + 1, 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
+				if (got <= 0 || got > kMaxPacket || !SameAddr(from, game)) continue;
 				buffer[0] = (char)kDataByte;
 				buffer[1] = (char)(p.id >> 8);
 				buffer[2] = (char)(p.id & 0xFF);
@@ -468,7 +490,7 @@ void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int
 			sockaddr_in from{};
 			addrlen_t fromSize = sizeof(from);
 			const int got = (int)recvfrom(tunnel, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
-			if (got < 3 || !SameAddr(from, room)) continue;
+			if (got < 3 || got > kMaxPacket + 3 || !SameAddr(from, room)) continue;
 
 			// The relay answering a check-in: WM2R|OK|players
 			if (got >= 8 && std::memcmp(buffer, "WM2R|OK|", 8) == 0)
