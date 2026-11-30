@@ -3,9 +3,9 @@ name: Relay server
 # Tests the room relay whenever it changes. On main it also publishes the build that relay servers pick up.
 on:
   push:
-    paths: ['relay/**', '.github/workflows/relay.yml']
+    paths: ['relay/**', 'src/RoomClient.*', 'tests/roomclient/**', '.github/workflows/relay.yml']
   pull_request:
-    paths: ['relay/**', '.github/workflows/relay.yml']
+    paths: ['relay/**', 'src/RoomClient.*', 'tests/roomclient/**', '.github/workflows/relay.yml']
   workflow_dispatch:
 
 permissions:
@@ -36,9 +36,22 @@ jobs:
             relay/wm2-relay-linux-amd64
             relay/wm2-relay-linux-amd64.sha256
 
+  # The plugin's side of a room, run for real against the relay and a stand-in game: three players, packets
+  # at the size limit, a full room, wrong codes, a dead server.
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Room client against the relay
+        run: tests/roomclient/run.sh
+
   # Relay servers check this release every hour and update themselves once no rooms are open.
   publish:
-    needs: test
+    needs: [test, client]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
