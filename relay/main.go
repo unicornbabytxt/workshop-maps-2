@@ -31,6 +31,7 @@ func main() {
 	flag.IntVar(&cfg.MaxClients, "max-players", cfg.MaxClients, "most players that can join one room")
 	flag.IntVar(&cfg.RoomsPerIP, "rooms-per-ip", cfg.RoomsPerIP, "most rooms one address can have open")
 	flag.IntVar(&cfg.ClientRate, "rate", cfg.ClientRate, "bytes per second each player may send and receive")
+	flag.IntVar(&cfg.TotalRate, "total-rate", cfg.TotalRate, "bytes per second the whole server will carry, all rooms together")
 	roomsOpen := flag.Bool("rooms-open", false, "ask the relay already running on this machine how many rooms are open, print it and exit")
 	flag.Parse()
 
