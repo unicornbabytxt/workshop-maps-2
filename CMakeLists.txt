@@ -11,6 +11,7 @@ set(BAKKESMOD_SDK "${CMAKE_SOURCE_DIR}/BakkesModSDK" CACHE PATH "BakkesMod SDK f
 add_library(WorkshopMaps SHARED
     src/WorkshopMaps.cpp
     src/Thumbs.cpp
+    src/RoomClient.cpp
     src/imgui/imgui.cpp
     src/imgui/imgui_draw.cpp
     src/imgui/imgui_widgets.cpp

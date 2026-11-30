@@ -1,0 +1,3 @@
+# Room servers for Play with Friends: name, IPv4 address, control port, separated by tabs.
+# The plugin reads this list when it starts, so a server can be added or moved without a new build.
+US East	167.172.254.51	7700

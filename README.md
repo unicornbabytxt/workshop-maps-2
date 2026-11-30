@@ -64,7 +64,21 @@ Most maps need the shared workshop textures or they look black or pink. The plug
 
 ## Play with friends
 
-Open the Play with Friends tab and pick "I'm hosting" or "I'm joining". Each side gets its own numbered steps.
+Open the Play with Friends tab and pick "I'm hosting" or "I'm joining". Everybody needs the plugin and has to launch Rocket League with anti-cheat off.
+
+### Room codes (the easy way)
+
+Nobody installs anything extra and nobody touches a router.
+
+Hosting: pick the map, hit "Host with a room code", and you get a 5 digit code. Send it to your friends. Turn on "Public room" first if you want the room to show up in everyone's room list. Leaving the map or hitting Close room ends the room.
+
+Joining: once the host is in the map, type their code and hit Join, or hit "Show public rooms" and pick one. The plugin installs the map first if you don't have it.
+
+How it works: the match still runs on the host's PC. A small relay server passes the game's traffic between the host and their friends, so nobody has to open a port. The relay sees players' IP addresses, the same as any game server would. It doesn't log them and keeps nothing on disk. Its code is in the `relay` folder.
+
+### Radmin, same house, or your own router
+
+Pick "Radmin, same house or router" at the top of the tab for the older ways. Each side gets its own numbered steps.
 
 Hosting:
 1. Get everyone on the same network. Easiest way with no router work: everybody installs the free Radmin VPN app, you create a network in it, and your friends join it. The plugin finds your address by itself. (ZeroTier, Tailscale and Hamachi work too.)
