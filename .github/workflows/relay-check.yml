@@ -6,6 +6,9 @@ on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+  # Also whenever the check itself or the server list changes, so a mistake in either shows up straight away.
+  push:
+    paths: ['tools/ping_relays.py', 'data/relays.tsv', '.github/workflows/relay-check.yml']
 
 permissions:
   contents: read
