@@ -1673,11 +1673,11 @@ void WorkshopMaps::onUnload()
 	gClosing = true;
 	room_.Stop();
 	beaconOn_ = false;
-	for (int i = 0; i < 160 && (gJobs > 0 || beaconThread_); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	for (int i = 0; i < 120 && (gJobs > 0 || beaconThread_); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 // Join code looks like "73.12.4.9:7777/298". The part after the slash is the map number so the map can be installed first.
-void WorkshopMaps::JoinGame(const std::string& codeRaw, const std::string& roomCode)
+void WorkshopMaps::JoinGame(const std::string& codeRaw, const std::string& roomCode, long long hostMapBytes)
 {
 	std::string code = Trim(codeRaw);
 	std::string mapId;
@@ -1700,9 +1700,23 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw, const std::string& roomC
 	if (!mapId.empty())
 	{
 		bool have = false;
+		fs::path mine;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			for (const MapEntry& m : maps_) if (m.id == mapId) have = true;
+			for (const MapEntry& m : maps_) if (m.id == mapId) { have = true; mine = m.file; }
+		}
+		// Same map number but a different file size means one of the two has an older version. The game
+		// refuses that join with "Content mismatch", which tells the player nothing, so say it here first.
+		if (have && hostMapBytes > 0)
+		{
+			std::error_code sizeEc;
+			const auto myBytes = fs::file_size(mine, sizeEc);
+			if (!sizeEc && (long long)myBytes != hostMapBytes)
+			{
+				SetStatus("You and the host have different versions of this map, and the game won't let you in like that. "
+					"Both of you: hit Reinstall next to it on the Workshop Maps tab, restart Rocket League, then try again.", true);
+				return;
+			}
 		}
 		if (!have)
 		{
@@ -2642,10 +2656,18 @@ void WorkshopMaps::StartRoom(const MapEntry& map)
 	const bool isPublic = roomPublic_;
 	roomIsPublic_ = isPublic;
 	const std::string mapId = map.id, mapName = map.name;
-	gameWrapper->Execute([this, relays, players, isPublic, mapId, mapName](GameWrapper*) {
+	// The map file's size goes along, so a friend's plugin can tell when their copy is a different version.
+	// A .udk is renamed to .upk when it's hosted, which is why the size is looked up both ways.
+	std::error_code ec;
+	fs::path upk = map.file;
+	upk.replace_extension(".upk");
+	auto size = fs::file_size(map.file, ec);
+	if (ec) { ec.clear(); size = fs::file_size(upk, ec); }
+	const long long mapBytes = ec ? 0 : (long long)size;
+	gameWrapper->Execute([this, relays, players, isPublic, mapId, mapName, mapBytes](GameWrapper*) {
 		UnrealStringWrapper playerName = gameWrapper->GetPlayerName();
 		const std::string hostName = playerName.IsNull() ? std::string("Someone") : playerName.ToString();
-		room_.Start(relays, isPublic, players, mapId, hostName, mapName, kPort);
+		room_.Start(relays, isPublic, players, mapId, hostName, mapName, kPort, mapBytes);
 	});
 }
 
@@ -2671,6 +2693,7 @@ void WorkshopMaps::JoinRoom(const std::string& code, std::vector<RelayServer> on
 			{
 				pendingJoin_ = ticket.address + (ticket.mapId.empty() ? "" : "/" + ticket.mapId);
 				pendingJoinRoom_ = code;
+				pendingJoinBytes_ = ticket.mapBytes;
 			}
 			roomJoinError_ = ticket.ok ? std::string() : ticket.error;
 		}
@@ -2986,12 +3009,15 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	LoadRelays();
 	{
 		std::string found, foundRoom;
+		long long foundBytes = 0;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			found.swap(pendingJoin_);
 			foundRoom.swap(pendingJoinRoom_);
+			foundBytes = pendingJoinBytes_;
+			pendingJoinBytes_ = 0;
 		}
-		if (!found.empty()) JoinGame(found, foundRoom);
+		if (!found.empty()) JoinGame(found, foundRoom, foundBytes);
 	}
 	// A join that stopped to install the map: carry on with it now the install is over.
 	if (!resumeJoin_.empty() && !busy)

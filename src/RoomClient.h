@@ -25,6 +25,7 @@ struct RoomTicket
 	std::string mapId;      // bakkesplugins map number, empty if the host's map has none
 	std::string mapName;
 	std::string hostName;
+	long long mapBytes = 0;   // size of the host's map file, 0 if unknown. A different size here means a different version
 	int players = 0;
 	int maxPlayers = 0;
 };
@@ -62,7 +63,7 @@ public:
 
 	// Closes any room already open, then opens a new one in the background.
 	void Start(std::vector<RelayServer> relays, bool isPublic, int maxPlayers, const std::string& mapId,
-		const std::string& hostName, const std::string& mapName, int gamePort);
+		const std::string& hostName, const std::string& mapName, int gamePort, long long mapBytes = 0);
 	void RequestStop();   // returns right away, the room closes within a moment
 	void Stop();          // waits until the room is closed
 
@@ -73,7 +74,7 @@ public:
 	std::string Error() const;
 
 private:
-	void Run(std::vector<RelayServer> relays, std::string hostMessage, int gamePort);
+	void Run(std::vector<RelayServer> relays, std::string hostMessage, std::string mapBytes, int gamePort);
 	void Fail(const std::string& why);
 	void StopLocked();
 

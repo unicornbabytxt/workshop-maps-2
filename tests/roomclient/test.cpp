@@ -40,7 +40,7 @@ int main(int argc, char** argv)
 	std::vector<RelayServer> relays{ { "Dead", "127.0.0.1", 39999 }, { "Test East", "127.0.0.1", relayPort } };
 
 	RoomHost host;
-	host.Start(relays, true, 4, "298", "Andrew|x\x01", "Neon Heights Rings", gamePort);
+	host.Start(relays, true, 4, "298", "Andrew|x\x01", "Neon Heights Rings", gamePort, 52428800);
 	for (int i = 0; i < 60 && host.GetState() == RoomHost::Opening; ++i) sleepMs(100);
 	CHECK(host.GetState() == RoomHost::Open, "host room opened (state %d, error '%s')", host.GetState(), host.Error().c_str());
 	const std::string code = host.Code();
@@ -56,6 +56,7 @@ int main(int argc, char** argv)
 	CHECK(ticket.ok, "lookup worked: %s %s", ticket.address.c_str(), ticket.error.c_str());
 	CHECK(ticket.mapId == "298" && ticket.mapName == "Neon Heights Rings" && ticket.hostName == "Andrewx", "ticket details: map %s '%s' host '%s' %d/%d",
 		ticket.mapId.c_str(), ticket.mapName.c_str(), ticket.hostName.c_str(), ticket.players, ticket.maxPlayers);
+	if (!oldRelay) CHECK(ticket.mapBytes == 52428800, "host's map file size reached the joiner: %lld", ticket.mapBytes);
 
 	// Three friends, several packets each, through relay -> host tunnel -> game and back.
 	// Each friend looks the code up themselves, the way their own plugin would: one lookup lets one player in.

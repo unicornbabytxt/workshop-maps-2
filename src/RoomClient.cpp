@@ -240,7 +240,7 @@ RoomTicket RoomLookup(const std::vector<RelayServer>& relays, const std::string&
 	bool busy = false, old = false, slow = false;
 	for (const Answer& a : answers)
 	{
-		// WM2R|GO|port|map number|players now|players max|host name|map name
+		// WM2R|GO|port|map number|players now|players max|host name|map name|map file size
 		const std::vector<std::string> f = Split(a.text, '|');
 		if (f.size() >= 2 && f[1] == "BUSY") busy = true;
 		if (f.size() >= 2 && f[1] == "OLD") old = true;
@@ -255,6 +255,7 @@ RoomTicket RoomLookup(const std::vector<RelayServer>& relays, const std::string&
 		ticket.maxPlayers = Digits(f[5], 3) ? std::atoi(f[5].c_str()) : 0;
 		ticket.hostName = f.size() > 6 ? Plain(f[6], 32) : "";
 		ticket.mapName = f.size() > 7 ? Plain(f[7], 48) : "";
+		ticket.mapBytes = f.size() > 8 && Digits(f[8], 12) ? std::atoll(f[8].c_str()) : 0;
 		return ticket;
 	}
 	if (answers.empty()) ticket.error = kUnreachable;
@@ -356,7 +357,7 @@ void RoomHost::StopLocked()
 }
 
 void RoomHost::Start(std::vector<RelayServer> relays, bool isPublic, int maxPlayers, const std::string& mapId,
-	const std::string& hostName, const std::string& mapName, int gamePort)
+	const std::string& hostName, const std::string& mapName, int gamePort, long long mapBytes)
 {
 	std::lock_guard<std::mutex> control(control_);
 	StopLocked();
@@ -373,10 +374,11 @@ void RoomHost::Start(std::vector<RelayServer> relays, bool isPublic, int maxPlay
 	const std::string message = std::string("WM2R|HOST|") + kProto + "|" + (isPublic ? "1" : "0") + "|" +
 		std::to_string(std::clamp(maxPlayers, 2, 10)) + "|" + (Digits(mapId, 9) ? mapId : "0") + "|" +
 		Plain(hostName, 32) + "|" + Plain(mapName, 48);
-	thread_ = std::thread([this, relays = std::move(relays), message, gamePort]() { Run(relays, message, gamePort); });
+	const std::string size = mapBytes > 0 ? std::to_string(mapBytes) : std::string("0");
+	thread_ = std::thread([this, relays = std::move(relays), message, size, gamePort]() { Run(relays, message, size, gamePort); });
 }
 
-void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int gamePort)
+void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, std::string mapBytes, int gamePort)
 {
 	struct Player
 	{
@@ -410,14 +412,15 @@ void RoomHost::Run(std::vector<RelayServer> relays, std::string hostMessage, int
 		for (const Answer& pong : pongs)
 		{
 			const std::vector<RelayServer> one{ relays[pong.relay] };
-			std::vector<Answer> reply = AskAll(tunnel, one, hostMessage + "|", kPad, 3000, false, kHostAnswers, nullptr, &running_);
+			// The message ends with two extra fields: the pass (empty the first time) and the map file's size.
+			std::vector<Answer> reply = AskAll(tunnel, one, hostMessage + "||" + mapBytes, kPad, 3000, false, kHostAnswers, nullptr, &running_);
 			for (int round = 0; round < 2 && running_ && !reply.empty() && reply[0].text.rfind("WM2R|TRY|", 0) == 0; ++round)
 			{
 				const std::string pass = reply[0].text.substr(9);
 				const bool passOk = !pass.empty() && pass.size() <= 64 &&
 					std::all_of(pass.begin(), pass.end(), [](unsigned char c) { return std::isalnum(c) != 0; });
 				if (!passOk) { reply.clear(); break; }
-				reply = AskAll(tunnel, one, hostMessage + "|" + pass, kPad, 3000, true, kHostAnswers, nullptr, &running_);
+				reply = AskAll(tunnel, one, hostMessage + "|" + pass + "|" + mapBytes, kPad, 3000, true, kHostAnswers, nullptr, &running_);
 			}
 			if (!running_) break;
 			if (reply.empty()) continue;

@@ -10,8 +10,8 @@ The plugin pads to 512 bytes (1200 for LIST). That rule keeps the server from be
 | Request | Reply |
 | --- | --- |
 | `WM2R\|PING\|nonce` | `WM2R\|PONG\|nonce\|open rooms\|room capacity\|relay build` |
-| `WM2R\|HOST\|1\|public 0/1\|players\|map number\|host name\|map name\|pass` | `WM2R\|TRY\|pass`, then `WM2R\|ROOM\|code\|port\|token`, or `FULL`, `SLOW`, `OLD` |
-| `WM2R\|JOIN\|1\|code` | `WM2R\|GO\|port\|map number\|players now\|players max\|host name\|map name`, or `NONE`, `BUSY`, `SLOW`, `OLD` |
+| `WM2R\|HOST\|1\|public 0/1\|players\|map number\|host name\|map name\|pass\|map file size` | `WM2R\|TRY\|pass`, then `WM2R\|ROOM\|code\|port\|token`, or `FULL`, `SLOW`, `OLD` |
+| `WM2R\|JOIN\|1\|code` | `WM2R\|GO\|port\|map number\|players now\|players max\|host name\|map name\|map file size`, or `NONE`, `BUSY`, `SLOW`, `OLD` |
 | `WM2R\|LIST\|1` | `WM2R\|ROOMS\|count` then one line per public room: `code\|map number\|players now\|players max\|host name\|map name` |
 
 `OLD` means the plugin is out of date. `SLOW` means that address is asking too often.

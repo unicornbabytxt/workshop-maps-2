@@ -162,6 +162,7 @@ type Room struct {
 	players  int // most players the host wants, counting the host
 	mapID    string
 	mapName  string
+	mapBytes string // size of the host's map file, so a joiner can tell they have a different version
 	hostName string
 	creator  netip.Addr
 	created  time.Time
@@ -365,7 +366,7 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 		s.mu.Unlock()
 		return fmt.Sprintf("WM2R|PONG|%s|%d|%d|%s", clean(f[2], 16), open, room, relayBuild)
 
-	case "HOST": // WM2R|HOST|version|public 0 or 1|players|map number|host name|map name|pass
+	case "HOST": // WM2R|HOST|version|public 0 or 1|players|map number|host name|map name|pass|map file size
 		if len(f) < 8 {
 			return ""
 		}
@@ -396,7 +397,11 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 		if players > s.cfg.MaxClients+1 {
 			players = s.cfg.MaxClients + 1
 		}
-		r, why := s.createRoom(from.Addr(), pass, f[3] == "1", players, digits(f[5], 9), clean(f[6], 32), clean(f[7], 48), now)
+		mapBytes := ""
+		if len(f) >= 10 {
+			mapBytes = digits(f[9], 12)
+		}
+		r, why := s.createRoom(from.Addr(), pass, f[3] == "1", players, digits(f[5], 9), mapBytes, clean(f[6], 32), clean(f[7], 48), now)
 		if r == nil {
 			return "WM2R|" + why
 		}
@@ -438,7 +443,7 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 			g.left++
 		}
 		g.until = now.Add(s.cfg.AllowTTL)
-		return fmt.Sprintf("WM2R|GO|%d|%s|%d|%d|%s|%s", r.port, r.mapID, len(r.clients)+1, r.players, r.hostName, r.mapName)
+		return fmt.Sprintf("WM2R|GO|%d|%s|%d|%d|%s|%s|%s", r.port, r.mapID, len(r.clients)+1, r.players, r.hostName, r.mapName, r.mapBytes)
 
 	case "LIST": // WM2R|LIST|version
 		if len(f) < 3 {
@@ -480,7 +485,7 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 	return ""
 }
 
-func (s *Server) createRoom(ip netip.Addr, pass string, public bool, players int, mapID, hostName, mapName string, now time.Time) (*Room, string) {
+func (s *Server) createRoom(ip netip.Addr, pass string, public bool, players int, mapID, mapBytes, hostName, mapName string, now time.Time) (*Room, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !allow(s.creates, ip, s.cfg.CreatesPerMinute, now) {
@@ -529,7 +534,7 @@ func (s *Server) createRoom(ip netip.Addr, pass string, public bool, players int
 		}
 		r := &Room{
 			srv: s, code: code, token: randomToken(), port: port, conn: conn,
-			public: public, players: players, mapID: mapID, mapName: mapName, hostName: hostName,
+			public: public, players: players, mapID: mapID, mapBytes: mapBytes, mapName: mapName, hostName: hostName,
 			creator: ip, created: now, pass: pass,
 			clients: map[netip.AddrPort]*client{}, byID: map[uint16]*client{}, allowed: map[netip.Addr]*grant{},
 		}

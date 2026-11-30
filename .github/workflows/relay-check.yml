@@ -1,0 +1,19 @@
+name: Relay check
+
+# Pings every room server twice an hour. If one stops answering, this run fails and GitHub emails the repo
+# owner. It can also be run by hand from the Actions tab to see how the servers are doing right now.
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ping room servers
+        run: python3 tools/ping_relays.py

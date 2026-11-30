@@ -146,7 +146,7 @@ func TestTwoPlayersThroughARoom(t *testing.T) {
 		t.Fatalf("a wrong code should find nothing, got %v", f)
 	}
 	f := join(t, friend1, control, h.code)
-	if len(f) != 8 || f[1] != "GO" || f[2] != strconv.Itoa(int(h.room.Port())) || f[3] != "298" || f[4] != "1" || f[5] != "4" || f[6] != "Andrew" || f[7] != "Neon Heights Rings" {
+	if len(f) != 9 || f[1] != "GO" || f[2] != strconv.Itoa(int(h.room.Port())) || f[3] != "298" || f[4] != "1" || f[5] != "4" || f[6] != "Andrew" || f[7] != "Neon Heights Rings" || f[8] != "" {
 		t.Fatalf("bad JOIN reply: %v", f)
 	}
 
@@ -500,12 +500,12 @@ func TestRoomNeedsAPassFromTheSameAddress(t *testing.T) {
 	}
 
 	// The real pass makes a room, and asking again gives the same room back.
-	hostPC.ask(control, ask+first[2], 512)
+	hostPC.ask(control, ask+first[2]+"|123456789", 512)
 	room := hostPC.want(time.Second)
 	if !strings.HasPrefix(room, "WM2R|ROOM|") {
 		t.Fatalf("expected a room, got %q", room)
 	}
-	hostPC.ask(control, ask+first[2], 512)
+	hostPC.ask(control, ask+first[2]+"|123456789", 512)
 	if again := hostPC.want(time.Second); again != room {
 		t.Fatalf("asking twice should give the same room: %q vs %q", room, again)
 	}
@@ -592,5 +592,22 @@ func TestServerWideAndPacketCaps(t *testing.T) {
 	}
 	if through == 0 || through > 14 {
 		t.Fatalf("expected roughly 10 of 100 packets within the server's budget, got %d", through)
+	}
+}
+
+// The host's map file size rides along, so a friend's plugin can spot a different version before joining.
+func TestMapSizeReachesTheJoiner(t *testing.T) {
+	_, control := testServer(t, nil)
+	hostPC, friend := newPeer(t), newPeer(t)
+	const ask = "WM2R|HOST|1|0|4|298|Andrew|Neon Heights Rings|"
+	hostPC.ask(control, ask+"|52428800", 512)
+	pass := strings.Split(hostPC.want(time.Second), "|")[2]
+	hostPC.ask(control, ask+pass+"|52428800", 512)
+	room := strings.Split(hostPC.want(time.Second), "|")
+	port, _ := strconv.Atoi(room[3])
+	hostPC.send(netip.AddrPortFrom(control.Addr(), uint16(port)), []byte("WM2R|BIND|"+room[4]))
+	hostPC.want(time.Second)
+	if f := join(t, friend, control, room[2]); len(f) != 9 || f[8] != "52428800" {
+		t.Fatalf("expected the map size in the answer, got %v", f)
 	}
 }

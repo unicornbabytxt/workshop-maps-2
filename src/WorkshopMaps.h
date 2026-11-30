@@ -126,7 +126,7 @@ private:
 	void ResolveHostMap(const std::vector<MapEntry>& maps);
 	void RefreshPublicRooms();
 	void HostGame(const MapEntry& map);
-	void JoinGame(const std::string& code, const std::string& roomCode = "");
+	void JoinGame(const std::string& code, const std::string& roomCode = "", long long hostMapBytes = 0);
 	void FindPublicIp();
 	void TryOpenPort();
 	void SpawnBall();
@@ -246,6 +246,7 @@ private:
 	std::string roomJoinError_;                                 // why the last room code didn't work
 	std::string pendingJoin_;                                   // a room was found, the UI thread connects to it on its next frame
 	std::string pendingJoinRoom_;                               // the room code that address belongs to
+	long long pendingJoinBytes_ = 0;                            // size of the host's map file, to compare with this PC's copy
 	std::vector<PublicRoom> publicRooms_;                       // what the last look at the public room list turned up
 	std::vector<FoundGame> foundGames_;                         // games the last network search turned up
 	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
