@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
@@ -21,7 +23,9 @@ const (
 	magic        = "WM2R|"
 	dataByte     = 0xD7 // first byte of a game packet travelling between the relay and the host
 	minRequest   = 48   // control requests shorter than this are ignored
-	maxPacket    = 2048
+	maxPacket    = 2048 // biggest game packet carried. Anything longer is dropped, never cut short
+	frameBytes   = 3    // the marker and player number in front of a packet between the relay and the host
+	relayBuild   = "2"  // goes out in every PONG, so it's easy to tell which build a server is running
 )
 
 // Config is everything that can be tuned. DefaultConfig has the values the real server runs with.
@@ -31,14 +35,17 @@ type Config struct {
 	PortMin     int    // room ports, one per room
 	PortMax     int
 
-	MaxClients int // most players that can join one room, whatever the host asks for
-	RoomsPerIP int // most rooms one address can have open at once
-	ClientRate int // bytes per second each player may send, and receive
+	MaxClients            int // most players that can join one room, whatever the host asks for
+	RoomsPerIP            int // most rooms one address can have open at once
+	ClientRate            int // bytes per second each player may send, and receive
+	ClientPackets         int // packets per second each player may send, and receive
+	TotalRate             int // bytes per second the whole server will carry, all rooms together
+	TotalCreatesPerMinute int // rooms the whole server will open in a minute
 
 	BindTimeout   time.Duration // a new room closes if its host never shows up
 	HostTimeout   time.Duration // a room closes when its host goes quiet this long
 	ClientTimeout time.Duration // a player is forgotten after this long without a packet
-	AllowTTL      time.Duration // how long looking a code up lets that address into the room
+	AllowTTL      time.Duration // how long a player has to connect after looking a code up
 	MaxRoomAge    time.Duration // rooms don't live forever
 	Sweep         time.Duration // how often old rooms and players are cleaned up
 
@@ -48,21 +55,24 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Bind:             "0.0.0.0",
-		ControlPort:      7700,
-		PortMin:          7701,
-		PortMax:          7900,
-		MaxClients:       9,
-		RoomsPerIP:       3,
-		ClientRate:       64 * 1024,
-		BindTimeout:      20 * time.Second,
-		HostTimeout:      45 * time.Second,
-		ClientTimeout:    30 * time.Second,
-		AllowTTL:         10 * time.Minute,
-		MaxRoomAge:       12 * time.Hour,
-		Sweep:            2 * time.Second,
-		CreatesPerMinute: 6,
-		LookupsPerMinute: 20,
+		Bind:                  "0.0.0.0",
+		ControlPort:           7700,
+		PortMin:               7701,
+		PortMax:               7900,
+		MaxClients:            9,
+		RoomsPerIP:            3,
+		ClientRate:            64 * 1024,
+		ClientPackets:         400,
+		TotalRate:             3 * 1024 * 1024,
+		TotalCreatesPerMinute: 120,
+		BindTimeout:           10 * time.Second,
+		HostTimeout:           45 * time.Second,
+		ClientTimeout:         30 * time.Second,
+		AllowTTL:              3 * time.Minute,
+		MaxRoomAge:            12 * time.Hour,
+		Sweep:                 2 * time.Second,
+		CreatesPerMinute:      6,
+		LookupsPerMinute:      20,
 	}
 }
 
@@ -70,11 +80,17 @@ type Server struct {
 	cfg     Config
 	control *net.UDPConn
 
-	mu        sync.Mutex
-	rooms     map[string]*Room // by room code
-	freePorts []int
-	creates   map[netip.Addr]*window
-	lookups   map[netip.Addr]*window
+	mu         sync.Mutex
+	rooms      map[string]*Room // by room code
+	freePorts  []int
+	creates    map[netip.Addr]*window
+	lookups    map[netip.Addr]*window
+	allCreates window           // room creations by everyone, this minute
+	asked      map[string]*Room // rooms by the pass that made them, so asking twice gives the same room
+	secret     []byte           // signs the passes handed out before a room is made
+
+	totalMu sync.Mutex
+	total   bucket // everything the server carries, all rooms together
 
 	relayed atomic.Int64
 	done    chan struct{}
@@ -121,11 +137,19 @@ func (b *bucket) take(n int, rate float64, now time.Time) bool {
 }
 
 type client struct {
-	id   uint16
-	addr netip.AddrPort
-	seen time.Time
-	up   bucket
-	down bucket
+	id       uint16
+	addr     netip.AddrPort
+	seen     time.Time
+	up       bucket // bytes
+	down     bucket
+	upPkts   bucket // packets
+	downPkts bucket
+}
+
+// grant is what looking a room code up earns: so many new players from that address, for a short while.
+type grant struct {
+	left  int
+	until time.Time
 }
 
 type Room struct {
@@ -138,6 +162,7 @@ type Room struct {
 	players  int // most players the host wants, counting the host
 	mapID    string
 	mapName  string
+	mapBytes string // size of the host's map file, so a joiner can tell they have a different version
 	hostName string
 	creator  netip.Addr
 	created  time.Time
@@ -149,7 +174,8 @@ type Room struct {
 	clients  map[netip.AddrPort]*client
 	byID     map[uint16]*client
 	nextID   uint16
-	allowed  map[netip.Addr]time.Time // addresses that looked the code up, and until when they may connect
+	allowed  map[netip.Addr]*grant // addresses that looked the code up and haven't connected yet
+	pass     string                // the pass this room was made with, empty for rooms made the old way
 	closed   bool
 }
 
@@ -172,7 +198,13 @@ func NewServer(cfg Config) (*Server, error) {
 		rooms:   map[string]*Room{},
 		creates: map[netip.Addr]*window{},
 		lookups: map[netip.Addr]*window{},
+		asked:   map[string]*Room{},
+		secret:  make([]byte, 32),
 		done:    make(chan struct{}),
+	}
+	if _, err := rand.Read(s.secret); err != nil {
+		control.Close()
+		return nil, err
 	}
 	for p := cfg.PortMin; p <= cfg.PortMax; p++ {
 		s.freePorts = append(s.freePorts, p)
@@ -215,6 +247,32 @@ func (s *Server) Close() {
 		s.closeRoom(r)
 	}
 	s.wg.Wait()
+}
+
+// carry reports whether the server as a whole still has room for n more bytes this moment.
+func (s *Server) carry(n int, now time.Time) bool {
+	s.totalMu.Lock()
+	defer s.totalMu.Unlock()
+	return s.total.take(n, float64(s.cfg.TotalRate), now)
+}
+
+// pass makes the short string a would-be host has to send back before a room is made for them. It proves
+// they really are at the address they claim, and it costs the server nothing to hand out. A pass is good
+// for the ten second slot it was made in and the one after.
+func (s *Server) pass(from netip.AddrPort, slot int64) string {
+	mac := hmac.New(sha256.New, s.secret)
+	fmt.Fprintf(mac, "%s|%d", from, slot)
+	return hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
+func (s *Server) passOK(from netip.AddrPort, given string, now time.Time) bool {
+	slot := now.Unix() / 10
+	for _, sl := range []int64{slot, slot - 1} {
+		if subtle.ConstantTimeCompare([]byte(given), []byte(s.pass(from, sl))) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func unmap(a netip.AddrPort) netip.AddrPort {
@@ -306,14 +364,31 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 		s.mu.Lock()
 		open, room := len(s.rooms), len(s.rooms)+len(s.freePorts)
 		s.mu.Unlock()
-		return fmt.Sprintf("WM2R|PONG|%s|%d|%d", clean(f[2], 16), open, room)
+		return fmt.Sprintf("WM2R|PONG|%s|%d|%d|%s", clean(f[2], 16), open, room, relayBuild)
 
-	case "HOST": // WM2R|HOST|version|public 0 or 1|players|map number|host name|map name
+	case "HOST": // WM2R|HOST|version|public 0 or 1|players|map number|host name|map name|pass|map file size
 		if len(f) < 8 {
 			return ""
 		}
 		if f[2] != protoVersion {
 			return "WM2R|OLD"
+		}
+		// Current plugins ask twice: first with an empty pass, to be handed one, then again with it. Nothing
+		// is set aside until the pass comes back, so asking from a made-up address gets nowhere. Asking again
+		// with the same pass gives the same room, so a lost answer can simply be asked for again.
+		// (The first plugin build sent no pass field at all. That still works, under the caps below.)
+		pass := ""
+		if len(f) >= 9 {
+			if !s.passOK(from, f[8], now) {
+				return "WM2R|TRY|" + s.pass(from, now.Unix()/10)
+			}
+			pass = f[8] + "|" + from.String()
+			s.mu.Lock()
+			made := s.asked[pass]
+			s.mu.Unlock()
+			if made != nil {
+				return fmt.Sprintf("WM2R|ROOM|%s|%d|%s", made.code, made.port, made.token)
+			}
 		}
 		players, _ := strconv.Atoi(f[4])
 		if players < 2 {
@@ -322,7 +397,11 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 		if players > s.cfg.MaxClients+1 {
 			players = s.cfg.MaxClients + 1
 		}
-		r, why := s.createRoom(from.Addr(), f[3] == "1", players, digits(f[5], 9), clean(f[6], 32), clean(f[7], 48), now)
+		mapBytes := ""
+		if len(f) >= 10 {
+			mapBytes = digits(f[9], 12)
+		}
+		r, why := s.createRoom(from.Addr(), pass, f[3] == "1", players, digits(f[5], 9), mapBytes, clean(f[6], 32), clean(f[7], 48), now)
 		if r == nil {
 			return "WM2R|" + why
 		}
@@ -353,8 +432,18 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 		if len(r.clients) >= r.players-1 {
 			return "WM2R|BUSY"
 		}
-		r.allowed[from.Addr()] = now.Add(s.cfg.AllowTTL)
-		return fmt.Sprintf("WM2R|GO|%d|%s|%d|%d|%s|%s", r.port, r.mapID, len(r.clients)+1, r.players, r.hostName, r.mapName)
+		// One lookup lets one new player in from this address. A second person in the same house looks the
+		// code up too and gets their own.
+		g := r.allowed[from.Addr()]
+		if g == nil || now.After(g.until) {
+			g = &grant{}
+			r.allowed[from.Addr()] = g
+		}
+		if g.left < r.players {
+			g.left++
+		}
+		g.until = now.Add(s.cfg.AllowTTL)
+		return fmt.Sprintf("WM2R|GO|%d|%s|%d|%d|%s|%s|%s", r.port, r.mapID, len(r.clients)+1, r.players, r.hostName, r.mapName, r.mapBytes)
 
 	case "LIST": // WM2R|LIST|version
 		if len(f) < 3 {
@@ -396,20 +485,38 @@ func (s *Server) handle(req string, size int, from netip.AddrPort, now time.Time
 	return ""
 }
 
-func (s *Server) createRoom(ip netip.Addr, public bool, players int, mapID, hostName, mapName string, now time.Time) (*Room, string) {
+func (s *Server) createRoom(ip netip.Addr, pass string, public bool, players int, mapID, mapBytes, hostName, mapName string, now time.Time) (*Room, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !allow(s.creates, ip, s.cfg.CreatesPerMinute, now) {
 		return nil, "SLOW"
 	}
-	mine := 0
+	if now.Sub(s.allCreates.start) >= time.Minute {
+		s.allCreates = window{start: now}
+	}
+	if s.allCreates.count++; s.allCreates.count > s.cfg.TotalCreatesPerMinute {
+		return nil, "FULL"
+	}
+	mine, waiting := 0, 0
 	for _, r := range s.rooms {
 		if r.creator == ip {
 			mine++
 		}
+		if r.pass == "" {
+			r.mu.Lock()
+			if !r.bound {
+				waiting++
+			}
+			r.mu.Unlock()
+		}
 	}
 	if mine >= s.cfg.RoomsPerIP {
 		return nil, "SLOW"
+	}
+	// Rooms asked for the old way come from an address nobody has checked. Only a handful may sit waiting
+	// for their host at once, so a flood of made-up requests can't use up every port.
+	if pass == "" && waiting >= 10 {
+		return nil, "FULL"
 	}
 
 	// Try a few ports in case something else on the machine is sitting on one.
@@ -427,11 +534,14 @@ func (s *Server) createRoom(ip netip.Addr, public bool, players int, mapID, host
 		}
 		r := &Room{
 			srv: s, code: code, token: randomToken(), port: port, conn: conn,
-			public: public, players: players, mapID: mapID, mapName: mapName, hostName: hostName,
-			creator: ip, created: now,
-			clients: map[netip.AddrPort]*client{}, byID: map[uint16]*client{}, allowed: map[netip.Addr]time.Time{},
+			public: public, players: players, mapID: mapID, mapBytes: mapBytes, mapName: mapName, hostName: hostName,
+			creator: ip, created: now, pass: pass,
+			clients: map[netip.AddrPort]*client{}, byID: map[uint16]*client{}, allowed: map[netip.Addr]*grant{},
 		}
 		s.rooms[code] = r
+		if pass != "" {
+			s.asked[pass] = r
+		}
 		s.wg.Add(1)
 		go r.serve()
 		return r, ""
@@ -452,6 +562,9 @@ func (s *Server) closeRoom(r *Room) {
 	if s.rooms[r.code] == r {
 		delete(s.rooms, r.code)
 		s.freePorts = append(s.freePorts, r.port)
+	}
+	if r.pass != "" && s.asked[r.pass] == r {
+		delete(s.asked, r.pass)
 	}
 	s.mu.Unlock()
 }
@@ -492,13 +605,10 @@ func (s *Server) sweep() {
 					if now.Sub(c.seen) > s.cfg.ClientTimeout {
 						delete(r.clients, addr)
 						delete(r.byID, c.id)
-					} else {
-						// Still playing, so the same address may reconnect without looking the code up again.
-						r.allowed[addr.Addr()] = now.Add(s.cfg.AllowTTL)
 					}
 				}
-				for ip, until := range r.allowed {
-					if now.After(until) {
+				for ip, g := range r.allowed {
+					if g.left <= 0 || now.After(g.until) {
 						delete(r.allowed, ip)
 					}
 				}
@@ -518,8 +628,11 @@ func (s *Server) sweep() {
 func (r *Room) serve() {
 	defer r.srv.wg.Done()
 	rate := float64(r.srv.cfg.ClientRate)
-	buf := make([]byte, maxPacket)
-	out := make([]byte, maxPacket+3)
+	pkts := float64(r.srv.cfg.ClientPackets)
+	// One byte bigger than the biggest thing that's allowed, so a packet that's too long shows up as too
+	// long and gets dropped. Without the spare byte it would arrive cut short and be passed on broken.
+	buf := make([]byte, maxPacket+frameBytes+1)
+	out := make([]byte, maxPacket+frameBytes)
 	for {
 		n, from, err := r.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -543,31 +656,40 @@ func (r *Room) serve() {
 
 		// Host -> one player. The host says which player with the two bytes after the marker.
 		if from == r.host {
-			if n < 3 || pkt[0] != dataByte {
+			if n < frameBytes || n > maxPacket+frameBytes || pkt[0] != dataByte {
 				r.mu.Unlock()
 				continue
 			}
 			r.hostSeen = now
 			c := r.byID[uint16(pkt[1])<<8|uint16(pkt[2])]
-			if c == nil || !c.down.take(n-3, rate, now) {
+			if c == nil || !c.downPkts.take(1, pkts, now) || !c.down.take(n-frameBytes, rate, now) {
 				r.mu.Unlock()
 				continue
 			}
 			to := c.addr
 			r.mu.Unlock()
-			r.conn.WriteToUDPAddrPort(pkt[3:], to)
-			r.srv.relayed.Add(int64(n - 3))
+			if !r.srv.carry(n-frameBytes, now) {
+				continue
+			}
+			r.conn.WriteToUDPAddrPort(pkt[frameBytes:], to)
+			r.srv.relayed.Add(int64(n - frameBytes))
 			continue
 		}
 
-		// Player -> host. New players only get in if their address looked the room code up first.
+		// Player -> host. A new player only gets in if their address looked the room code up, and each
+		// lookup is good for one player.
+		if n > maxPacket {
+			r.mu.Unlock()
+			continue
+		}
 		c := r.clients[from]
 		if c == nil {
-			until, ok := r.allowed[from.Addr()]
-			if !ok || now.After(until) || len(r.clients) >= r.players-1 {
+			g := r.allowed[from.Addr()]
+			if g == nil || g.left <= 0 || now.After(g.until) || len(r.clients) >= r.players-1 {
 				r.mu.Unlock()
 				continue
 			}
+			g.left--
 			for r.nextID++; r.byID[r.nextID] != nil; r.nextID++ {
 			}
 			c = &client{id: r.nextID, addr: from}
@@ -575,16 +697,19 @@ func (r *Room) serve() {
 			r.byID[c.id] = c
 		}
 		c.seen = now
-		if !c.up.take(n, rate, now) {
+		if !c.upPkts.take(1, pkts, now) || !c.up.take(n, rate, now) {
 			r.mu.Unlock()
 			continue
 		}
 		host, id := r.host, c.id
 		r.mu.Unlock()
+		if !r.srv.carry(n, now) {
+			continue
+		}
 
 		out[0], out[1], out[2] = dataByte, byte(id>>8), byte(id)
-		copy(out[3:], pkt)
-		r.conn.WriteToUDPAddrPort(out[:3+n], host)
+		copy(out[frameBytes:], pkt)
+		r.conn.WriteToUDPAddrPort(out[:frameBytes+n], host)
 		r.srv.relayed.Add(int64(n))
 	}
 }

@@ -8,7 +8,8 @@
 #
 # What it sets up:
 #   - the relay as a service that starts on boot and restarts if it ever stops
-#   - an hourly check for a newer relay build, which waits until no rooms are open
+#   - an hourly check for a newer relay build, which waits until no rooms are open. The relay itself always
+#     runs as an unprivileged user, including the one time the updater asks it a question
 #   - a firewall that only lets the relay's ports in. Remote login (SSH) is closed completely.
 #     Nothing on the server is worth saving, so if it ever misbehaves, delete it and make a new one.
 set -euo pipefail
@@ -54,6 +55,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Pick up the newest copy of the update script first. A copy that didn't arrive whole is thrown away.
+ExecStartPre=-/usr/bin/curl -fsSL --retry 2 -o /opt/wm2-relay/update.sh.new https://raw.githubusercontent.com/unicornbabytxt/workshop-maps-2/main/relay/deploy/update.sh
+ExecStartPre=-/bin/bash -c 'cd /opt/wm2-relay && test -s update.sh.new && bash -n update.sh.new && chmod 755 update.sh.new && mv -f update.sh.new update.sh'
 ExecStart=/opt/wm2-relay/update.sh
 UNIT
 

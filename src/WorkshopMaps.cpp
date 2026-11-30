@@ -30,11 +30,12 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.10.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.11.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
 	const char* kSite = "https://bakkesplugins.com/maps";
+	const char* kInstallingSuffix = ".installing";   // a map folder that's still being unpacked, skipped by the map list
 	const char* kCdn = "https://cdn.bakkesplugins.com/";
 	const int kPort = 7777;
 	const unsigned short kFindPort = 47778;   // hosts answer "who's hosting?" questions from the local network on this port
@@ -287,14 +288,28 @@ namespace
 		return Trim(title);
 	}
 
+	// Background work that still points at the plugin: threads it started and web requests it's waiting on.
+	// Turning the plugin off waits for this to reach zero, so nothing is left running inside it afterwards.
+	std::atomic<int> gJobs{ 0 };
+	std::atomic<bool> gClosing{ false };
+	void BeginJob() { ++gJobs; }
+	struct JobDone
+	{
+		JobDone() = default;
+		JobDone(const JobDone&) = delete;
+		JobDone& operator=(const JobDone&) = delete;
+		~JobDone() { --gJobs; }
+	};
+
 	bool IsMapFile(const fs::path& p)
 	{
 		std::string ext = Lower(p.extension().string());
 		return ext == ".upk" || ext == ".udk";
 	}
 
-	// Finds the map file inside a folder. Renames .udk to .upk because that is what the game loads.
-	fs::path FindMapFile(const fs::path& folder)
+	// Finds the map file inside a folder. The game only loads .upk, so with renameUdk a lone .udk is renamed.
+	// That's only done in folders the plugin made itself. Other people's folders are left exactly as they are.
+	fs::path FindMapFile(const fs::path& folder, bool renameUdk)
 	{
 		std::error_code ec;
 		fs::path found;
@@ -304,7 +319,7 @@ namespace
 			if (Lower(it->path().extension().string()) == ".upk") return it->path();
 			if (found.empty()) found = it->path();
 		}
-		if (!found.empty())
+		if (!found.empty() && renameUdk)
 		{
 			fs::path upk = found;
 			upk.replace_extension(".upk");
@@ -314,7 +329,21 @@ namespace
 		return found;
 	}
 
-	// Runs a program hidden and waits for it. Returns true if it exited with code 0.
+	// A map that's still a .udk gets renamed the moment it's about to be played, because that's the point
+	// where the player has asked for it. Returns the path to load.
+	fs::path AsUpk(const fs::path& file)
+	{
+		if (Lower(file.extension().string()) != ".udk") return file;
+		fs::path upk = file;
+		upk.replace_extension(".upk");
+		std::error_code ec;
+		fs::rename(file, upk, ec);
+		return ec ? file : upk;
+	}
+
+	// Runs a program hidden and waits for it. Returns true if it finished with exit code 0.
+	// It waits in short steps, so turning the plugin off doesn't hang on a slow unzip, and a program that
+	// runs past ten minutes is stopped, not left going in the background.
 	bool RunHidden(std::wstring commandLine)
 	{
 		STARTUPINFOW si{};
@@ -322,12 +351,49 @@ namespace
 		PROCESS_INFORMATION pi{};
 		if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
 			return false;
-		WaitForSingleObject(pi.hProcess, 10 * 60 * 1000);
+		bool finished = false;
+		for (int waited = 0; waited < 10 * 60 * 1000 && !gClosing; waited += 200)
+		{
+			if (WaitForSingleObject(pi.hProcess, 200) == WAIT_OBJECT_0)
+			{
+				finished = true;
+				break;
+			}
+		}
+		if (!finished)
+		{
+			TerminateProcess(pi.hProcess, 1);
+			WaitForSingleObject(pi.hProcess, 5000);
+		}
 		DWORD code = 1;
 		GetExitCodeProcess(pi.hProcess, &code);
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
-		return code == 0;
+		return finished && code == 0;
+	}
+
+	// Makes a path safe to put between single quotes in a PowerShell command. PowerShell ends a quoted
+	// string at a plain apostrophe and at the curly ones too, so every one of them is doubled.
+	std::wstring PsQuoted(const std::wstring& text)
+	{
+		std::wstring out;
+		for (wchar_t c : text)
+		{
+			out += c;
+			if (c == L'\'' || c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201B) out += c;
+		}
+		return out;
+	}
+
+	// Unpacks a zip into a folder. Windows 10 and 11 ship tar.exe, which unpacks zips. PowerShell is the fallback.
+	bool Unzip(const fs::path& zip, const fs::path& dest)
+	{
+		wchar_t sysDir[MAX_PATH] = {};
+		GetSystemDirectoryW(sysDir, MAX_PATH);
+		if (RunHidden(L"\"" + std::wstring(sysDir) + L"\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + dest.wstring() + L"\"")) return true;
+		if (gClosing) return false;
+		return RunHidden(L"powershell.exe -NoProfile -NonInteractive -Command \"Expand-Archive -Force -LiteralPath '" + PsQuoted(zip.wstring()) +
+			L"' -DestinationPath '" + PsQuoted(dest.wstring()) + L"'\"");
 	}
 
 	fs::path DefaultMapsDir()
@@ -439,6 +505,7 @@ namespace
 
 void WorkshopMaps::onLoad()
 {
+	gClosing = false;
 	cvarManager->registerCvar("wm_maps_dir", "", "Workshop maps folder. Empty = <Rocket League>/TAGame/CookedPCConsole/mods");
 
 	// Console shortcuts: "wm_install 298" and "wm_open"
@@ -482,8 +549,12 @@ void WorkshopMaps::EnsureAutoload()
 	const fs::path cfg = gameWrapper->GetBakkesModPath() / "cfg" / "plugins.cfg";
 	std::vector<std::string> lines;
 	bool present = false, changed = false;
+	std::error_code ec;
+	const bool exists = fs::exists(cfg, ec);
 	{
 		std::ifstream in(cfg);
+		// Other plugins' lines live in this file too. If it's there but can't be read in full, it's left alone.
+		if (exists && !in) return;
 		std::string line;
 		while (std::getline(in, line))
 		{
@@ -492,12 +563,32 @@ void WorkshopMaps::EnsureAutoload()
 			if (t == "plugin load workshopmaps") { changed = true; continue; } // the 1.0 name
 			lines.push_back(line);
 		}
+		if (in.bad()) return;
 	}
 	if (!present) { lines.push_back(wanted); changed = true; }
 	if (!changed) return;
-	std::ofstream out(cfg, std::ios::trunc);
-	if (!out) { cvarManager->log("[WorkshopMaps] Couldn't write plugins.cfg, autoload not set."); return; }
-	for (const std::string& line : lines) out << line << "\n";
+
+	// Written to a second file first and then swapped in, so the real one is never left half written.
+	fs::path fresh = cfg;
+	fresh += ".wm2new";
+	{
+		std::ofstream out(fresh, std::ios::trunc);
+		for (const std::string& line : lines) out << line << "\n";
+		out.flush();
+		if (!out)
+		{
+			out.close();
+			fs::remove(fresh, ec);
+			cvarManager->log("[WorkshopMaps] Couldn't write plugins.cfg, autoload not set.");
+			return;
+		}
+	}
+	fs::rename(fresh, cfg, ec);
+	if (ec)
+	{
+		fs::remove(fresh, ec);
+		cvarManager->log("[WorkshopMaps] Couldn't update plugins.cfg, autoload not set.");
+	}
 }
 
 fs::path WorkshopMaps::BackupDir()
@@ -588,8 +679,12 @@ void WorkshopMaps::RefreshMaps()
 	{
 		if (it->is_directory(ec))
 		{
-			if (Lower(it->path().filename().string()) == "acplugin") continue; // AlphaConsole's own files, not a map
-			fs::path file = FindMapFile(it->path());
+			const std::string folderName = Lower(it->path().filename().string());
+			if (folderName == "acplugin") continue; // AlphaConsole's own files, not a map
+			if (folderName.size() > std::strlen(kInstallingSuffix) && folderName.rfind(kInstallingSuffix) == folderName.size() - std::strlen(kInstallingSuffix)) continue; // still unpacking
+			std::error_code markEc;
+			const bool ours = fs::exists(it->path() / "mapname.txt", markEc);   // the plugin leaves this file in every folder it makes
+			fs::path file = FindMapFile(it->path(), ours);
 			if (file.empty()) continue;
 			MapEntry entry;
 			entry.name = PrettyName(it->path().filename().string());
@@ -666,7 +761,9 @@ void WorkshopMaps::FetchPage(std::string id, int attempt)
 	req.headers["User-Agent"] = kUserAgent;
 	req.headers["Accept"] = "text/html,*/*";
 
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this, id, attempt](int code, std::string data) {
+		JobDone done;
 		std::string zipUrl = code == 200 ? FindZipUrl(data) : "";
 		if (zipUrl.empty())
 		{
@@ -704,7 +801,9 @@ void WorkshopMaps::DownloadZip(std::string id, std::string title, std::string ur
 		if (total > 0) progress_ = (float)(now / total);
 	};
 
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, zipPath.wstring(), [this, id, folderName, zipPath](int code, std::wstring) {
+		JobDone done;
 		std::error_code ec;
 		std::string error;
 		if (code != 200)
@@ -714,9 +813,9 @@ void WorkshopMaps::DownloadZip(std::string id, std::string title, std::string ur
 		else
 		{
 			SetStatus("Unpacking " + folderName + "...");
-			if (InstallZip(zipPath, folderName, error))
+			fs::path fresh;
+			if (InstallZip(zipPath, folderName, error, &fresh))
 			{
-				const fs::path fresh = MapsDir() / SafeName(folderName);
 				std::ofstream(fresh / "mapid.txt") << id;
 
 				// This was a reinstall over an old copy: move the old one to the backup folder so only the fresh
@@ -728,7 +827,7 @@ void WorkshopMaps::DownloadZip(std::string id, std::string title, std::string ur
 				}
 				if (!old.empty())
 				{
-					const fs::path root = MapsDir();
+					const fs::path root = fresh.parent_path();
 					const fs::path oldFolder = old.parent_path();
 					const bool sameFolder = oldFolder == fresh;
 					if (!sameFolder && fs::exists(old, ec))
@@ -750,31 +849,57 @@ void WorkshopMaps::DownloadZip(std::string id, std::string title, std::string ur
 	});
 }
 
-bool WorkshopMaps::InstallZip(const fs::path& zip, const std::string& folderNameRaw, std::string& error)
+bool WorkshopMaps::InstallZip(const fs::path& zip, const std::string& folderNameRaw, std::string& error, fs::path* installedFolder)
 {
 	std::string folderName = SafeName(folderNameRaw);
 	if (folderName.empty()) { error = "Bad map name."; return false; }
 
+	// The maps folder is read once here. Changing it in Settings mid-install can't split the install in two.
 	std::error_code ec;
-	fs::path target = MapsDir() / folderName;
-	fs::remove_all(target, ec); // reinstalling replaces the old copy
-	fs::create_directories(target, ec);
-	if (ec) { error = "Couldn't create " + target.string() + ". If Rocket League is in Program Files, try running it once as admin or pick another maps folder in Settings."; return false; }
+	const fs::path root = MapsDir();
+	const fs::path target = root / folderName;
 
-	// Windows 10 and 11 ship tar.exe which unpacks zips. PowerShell is the fallback.
-	wchar_t sysDir[MAX_PATH] = {};
-	GetSystemDirectoryW(sysDir, MAX_PATH);
-	bool ok = RunHidden(L"\"" + std::wstring(sysDir) + L"\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + target.wstring() + L"\"");
-	if (!ok)
-		ok = RunHidden(L"powershell.exe -NoProfile -NonInteractive -Command \"Expand-Archive -Force -LiteralPath '" + zip.wstring() + L"' -DestinationPath '" + target.wstring() + L"'\"");
+	// Unpack next to where the map is going, under a name the map list skips. The copy that's already
+	// installed isn't touched until the new one has unpacked and has a map file in it.
+	const fs::path staging = root / (folderName + kInstallingSuffix);
+	fs::remove_all(staging, ec);
+	ec.clear();
+	fs::create_directories(staging, ec);
+	if (ec) { error = "Couldn't create " + staging.string() + ". If Rocket League is in Program Files, try running it once as admin or pick another maps folder in Settings."; return false; }
 
-	fs::path mapFile = ok ? FindMapFile(target) : fs::path();
+	const bool ok = Unzip(zip, staging);
+	fs::path mapFile = ok ? FindMapFile(staging, true) : fs::path();
 	if (mapFile.empty())
 	{
-		fs::remove_all(target, ec);
+		fs::remove_all(staging, ec);
 		error = ok ? "That zip doesn't have a map file (.upk or .udk) in it." : "Couldn't unpack the zip.";
 		return false;
 	}
+	std::ofstream(staging / "mapname.txt") << folderNameRaw;
+
+	// Now swap. The old copy moves to the backup folder, so one earlier copy of every map can be got back.
+	if (fs::exists(target, ec))
+	{
+		fs::remove_all(BackupDir() / target.filename(), ec);   // only the most recent earlier copy is kept
+		if (!MoveToBackup(target))
+		{
+			fs::remove_all(staging, ec);
+			error = "Couldn't move the old copy of this map out of the way, so it was left as it is. If that map is loaded right now, leave it and try again.";
+			return false;
+		}
+	}
+	ec.clear();
+	const fs::path inStaging = fs::relative(mapFile, staging, ec);
+	ec.clear();
+	fs::rename(staging, target, ec);
+	if (ec)
+	{
+		error = "The map unpacked but couldn't be put in place (" + ec.message() + "). The earlier copy is in " + BackupDir().string() + ".";
+		fs::remove_all(staging, ec);
+		return false;
+	}
+	mapFile = inStaging.empty() ? FindMapFile(target, true) : target / inStaging;
+	if (installedFolder) *installedFolder = target;
 
 	std::ofstream(target / "mapname.txt") << folderNameRaw;
 
@@ -785,7 +910,6 @@ bool WorkshopMaps::InstallZip(const fs::path& zip, const std::string& folderName
 		std::lock_guard<std::mutex> lock(mutex_);
 		maps = maps_;
 	}
-	const fs::path root = MapsDir();
 	const std::string key = Lower(mapFile.filename().string());
 	for (const MapEntry& m : maps)
 	{
@@ -800,17 +924,20 @@ void WorkshopMaps::LoadMap(const MapEntry& map)
 {
 	MarkPlayed(map);
 	beaconOn_ = false;
+	room_.RequestStop();   // and so is its room, or the code would keep working with no game behind it
 	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted game is over
+	const fs::path file = AsUpk(map.file);
+	if (file != map.file) RefreshMaps();
 	if (freeplayMode_)
 	{
 		// Same game mode the real Free Play uses, so the ball and your own free play bindings come with it.
-		std::string arena = map.file.string();
+		std::string arena = file.string();
 		std::replace(arena.begin(), arena.end(), '/', '\\');
 		std::string command = "start " + arena + "?Game=TAGame.GameInfo_Tutorial_TA?GameTags=Freeplay";
 		gameWrapper->Execute([this, command](GameWrapper*) { gameWrapper->ExecuteUnrealCommand(command); });
 		return;
 	}
-	std::string path = map.file.generic_string();
+	std::string path = file.generic_string();
 	gameWrapper->Execute([this, path](GameWrapper*) {
 		cvarManager->executeCommand("load_workshop \"" + path + "\"");
 	});
@@ -818,6 +945,12 @@ void WorkshopMaps::LoadMap(const MapEntry& map)
 
 void WorkshopMaps::CheckForUpdate(bool manual)
 {
+#ifdef WM_NO_SELF_UPDATE
+	// Built for a store that reviews every update (bakkesplugins.com). This build never fetches a newer
+	// copy of itself, updates come through the store.
+	(void)manual;
+	return;
+#else
 	if (WM_BUILD <= 0) return; // local test build
 	// Runs at game start and every time the window opens, but no more than once a minute.
 	// The Check for updates button skips that wait.
@@ -836,7 +969,9 @@ void WorkshopMaps::CheckForUpdate(bool manual)
 		CurlRequest req;
 		req.url = std::string(kUpdateBase) + "version.txt";
 		req.verb = "GET";
+		BeginJob();
 		HttpWrapper::SendCurlRequest(req, [this, readBuild, manual](int code, std::string data) {
+			JobDone done;
 			const int build = readBuild(code, data);
 			if (build > 0) latestBuild_ = build;
 			if (manual) updateCheck_ = build > 0 ? 2 : 3;
@@ -856,7 +991,9 @@ void WorkshopMaps::CheckForUpdate(bool manual)
 	req.verb = "GET";
 	req.headers["User-Agent"] = kUserAgent;
 	req.headers["Accept"] = "application/vnd.github.raw";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this, readBuild, askRawFile](int code, std::string data) {
+		JobDone done;
 		const int build = readBuild(code, data);
 		if (build <= 0)
 		{
@@ -866,6 +1003,7 @@ void WorkshopMaps::CheckForUpdate(bool manual)
 		latestBuild_ = build;
 		updateCheck_ = 2;
 	});
+#endif
 }
 
 // Finds an installed map in the Browse list by its name. Returns the map number, or 0 when it isn't there.
@@ -934,7 +1072,9 @@ void WorkshopMaps::LoadCatalog(bool force)
 	CurlRequest req;
 	req.url = kCatalogUrl;
 	req.verb = "GET";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this, cache, haveList](int code, std::string data) {
+		JobDone done;
 		std::vector<CatalogEntry> fresh = code == 200 ? ParseCatalog(data) : std::vector<CatalogEntry>();
 		if (fresh.empty())
 		{
@@ -970,7 +1110,9 @@ void WorkshopMaps::InstallUpdate()
 	CurlRequest req;
 	req.url = std::string(kUpdateBase) + "WorkshopMaps2.dll";
 	req.verb = "GET";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, incoming.wstring(), [this, current, incoming, old](int code, std::wstring) {
+		JobDone done;
 		std::error_code ec;
 		bool valid = code == 200 && fs::exists(incoming, ec) && fs::file_size(incoming, ec) > 100 * 1024;
 		if (valid)
@@ -989,11 +1131,21 @@ void WorkshopMaps::InstallUpdate()
 		fs::remove(old, ec);
 		ec.clear();
 		fs::rename(current, old, ec);
-		if (!ec) fs::rename(incoming, current, ec);
+		if (!ec)
+		{
+			fs::rename(incoming, current, ec);
+			if (ec)
+			{
+				// The new file wouldn't go in. Put the working one back so the plugin is still there next launch.
+				std::error_code back;
+				fs::rename(old, current, back);
+			}
+		}
 		updating_ = false;
 		if (ec)
 		{
-			SetStatus("Couldn't swap in the update: " + ec.message(), true);
+			fs::remove(incoming, ec);
+			SetStatus("Couldn't swap in the update, so nothing was changed. Try again after restarting Rocket League.", true);
 			return;
 		}
 		updated_ = true;
@@ -1040,7 +1192,9 @@ void WorkshopMaps::DownloadTextures()
 	req.verb = "GET";
 	req.headers["User-Agent"] = kUserAgent;
 	req.headers["Accept"] = "text/html,*/*";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this, dir, zip, failed](int code, std::string data) {
+		JobDone done;
 		const std::string zipUrl = code == 200 ? FindZipUrl(data) : "";
 		if (zipUrl.empty())
 		{
@@ -1059,7 +1213,9 @@ void WorkshopMaps::DownloadTextures()
 		dl.progress_function = [this](double total, double now, double, double) {
 			if (total > 0) textureProgress_ = (float)(now / total);
 		};
+		BeginJob();
 		HttpWrapper::SendCurlRequest(dl, zip.wstring(), [this, zip, failed](int code, std::wstring) {
+			JobDone done;
 			std::error_code ec;
 			textureDownload_ = false;
 			if (code != 200 || !fs::exists(zip, ec) || fs::file_size(zip, ec) == 0)
@@ -1079,16 +1235,14 @@ void WorkshopMaps::InstallTexturesFromZip(const fs::path& zip)
 	if (texturesBusy_.exchange(true)) return;
 	SetStatus("Installing workshop textures...");
 	const fs::path tmp = gameWrapper->GetDataFolder() / "workshopmaps" / "textures_tmp";
+	BeginJob();
 	std::thread([this, zip, tmp]() {
+		JobDone done;
 		std::error_code ec;
 		fs::remove_all(tmp, ec);
 		fs::create_directories(tmp, ec);
 
-		wchar_t sysDir[MAX_PATH] = {};
-		GetSystemDirectoryW(sysDir, MAX_PATH);
-		bool ok = RunHidden(L"\"" + std::wstring(sysDir) + L"\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + tmp.wstring() + L"\"");
-		if (!ok)
-			ok = RunHidden(L"powershell.exe -NoProfile -NonInteractive -Command \"Expand-Archive -Force -LiteralPath '" + zip.wstring() + L"' -DestinationPath '" + tmp.wstring() + L"'\"");
+		const bool ok = Unzip(zip, tmp);
 
 		const fs::path root = CookedDir();
 		int found = 0, installed = 0, failed = 0;
@@ -1124,8 +1278,11 @@ void WorkshopMaps::InstallTexturesFromZip(const fs::path& zip)
 // While textures are missing, watch the Downloads folder for a textures zip and install it by itself.
 void WorkshopMaps::PollTextureZip()
 {
-	if (texturesMissing_ == 0 || texturesBusy_) return;
+	// Only after "Download in browser" was pressed, only for a while, and only a zip that showed up since.
+	// Otherwise any old zip in Downloads with "texture" in its name would get unpacked without being asked.
+	if (texturesMissing_ == 0 || texturesBusy_ || !textureWatch_) return;
 	const double now = ImGui::GetTime();
+	if (now - textureWatchSince_ > 20 * 60.0) { textureWatch_ = false; return; }
 	if (now - lastTexturePoll_ < 3.0) return;
 	lastTexturePoll_ = now;
 
@@ -1140,9 +1297,11 @@ void WorkshopMaps::PollTextureZip()
 		if (Lower(it->path().filename().string()).find("texture") == std::string::npos) continue;
 		if (std::find(triedTextureZips_.begin(), triedTextureZips_.end(), it->path()) != triedTextureZips_.end()) continue;
 		const auto t = it->last_write_time(ec);
+		if (ec || t < textureWatchFrom_) continue;
 		if (best.empty() || t > bestTime) { best = it->path(); bestTime = t; }
 	}
 	if (best.empty()) return;
+	textureWatch_ = false;
 	triedTextureZips_.push_back(best);
 	InstallTexturesFromZip(best);
 }
@@ -1234,14 +1393,20 @@ void WorkshopMaps::RefreshVlans()
 // crashes a few seconds into a hosted match on those. Returns 0 while checking, 1 if the map has it, 2 if not.
 int WorkshopMaps::MatchReadyState(const fs::path& mapFile)
 {
-	const std::string key = mapFile.string();
+	// Size and date go into the key, so a reinstalled or replaced map gets checked again.
+	std::error_code ec;
+	const auto size = fs::file_size(mapFile, ec);
+	const auto stamp = fs::last_write_time(mapFile, ec).time_since_epoch().count();
+	const std::string key = mapFile.string() + "|" + std::to_string(size) + "|" + std::to_string(stamp);
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		auto it = matchReady_.find(key);
 		if (it != matchReady_.end()) return it->second;
 		matchReady_[key] = 0;
 	}
+	BeginJob();
 	std::thread([this, mapFile, key]() {
+		JobDone done;
 		const bool ready = FileContains(mapFile, "Pylon_Soccar_TA");
 		std::lock_guard<std::mutex> lock(mutex_);
 		matchReady_[key] = ready ? 1 : 2;
@@ -1253,7 +1418,10 @@ int WorkshopMaps::MatchReadyState(const fs::path& mapFile)
 void WorkshopMaps::HostGame(const MapEntry& map)
 {
 	MarkPlayed(map);
-	std::string arena = map.file.string();
+	room_.RequestStop();   // a room belongs to one hosted game. Hosting again, any way at all, ends the last one's room
+	const fs::path file = AsUpk(map.file);
+	if (file != map.file) RefreshMaps();
+	std::string arena = file.string();
 	std::replace(arena.begin(), arena.end(), '/', '\\');
 	int players = std::clamp(hostPlayers_, 2, 8) & ~1;
 	const bool freeRoam = hostFreeRoam_;
@@ -1386,7 +1554,9 @@ void WorkshopMaps::AnswerGameSearches()
 void WorkshopMaps::FindLocalGames()
 {
 	if (findState_.exchange(1) == 1) return;
+	BeginJob();
 	std::thread([this]() {
+		JobDone done;
 		std::vector<FoundGame> games;
 		WSADATA wsa;
 		if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0)
@@ -1497,13 +1667,17 @@ void WorkshopMaps::FindLocalGames()
 // The plugin is being turned off: stop answering network searches and give that thread a moment to finish.
 void WorkshopMaps::onUnload()
 {
+	// Everything running in the background still points at the plugin. Stop what can be stopped, then wait
+	// for the rest to finish, so nothing is left running inside the plugin once it's gone. Lookups and
+	// searches end in a second or two. A big download can outlast the wait, and that's the one case left.
+	gClosing = true;
 	room_.Stop();
 	beaconOn_ = false;
-	for (int i = 0; i < 20 && beaconThread_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	for (int i = 0; i < 120 && (gJobs > 0 || beaconThread_); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 // Join code looks like "73.12.4.9:7777/298". The part after the slash is the map number so the map can be installed first.
-void WorkshopMaps::JoinGame(const std::string& codeRaw)
+void WorkshopMaps::JoinGame(const std::string& codeRaw, const std::string& roomCode, long long hostMapBytes)
 {
 	std::string code = Trim(codeRaw);
 	std::string mapId;
@@ -1526,17 +1700,48 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw)
 	if (!mapId.empty())
 	{
 		bool have = false;
+		fs::path mine;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			for (const MapEntry& m : maps_) if (m.id == mapId) have = true;
+			for (const MapEntry& m : maps_) if (m.id == mapId) { have = true; mine = m.file; }
+		}
+		// Same map number but a different file size means one of the two has an older version. The game
+		// refuses that join with "Content mismatch", which tells the player nothing, so say it here first.
+		if (have && hostMapBytes > 0)
+		{
+			std::error_code sizeEc;
+			const auto myBytes = fs::file_size(mine, sizeEc);
+			if (!sizeEc && (long long)myBytes != hostMapBytes)
+			{
+				SetStatus("You and the host have different versions of this map, and the game won't let you in like that. "
+					"Both of you: hit Reinstall next to it on the Workshop Maps tab, restart Rocket League, then try again.", true);
+				return;
+			}
 		}
 		if (!have)
 		{
-			if (!busy_) InstallFromInput(mapId);
-			SetStatus("You don't have this map yet, installing it now. Hit Join again when it says Installed.");
+			if (busy_)
+			{
+				SetStatus("You need this map first, and another install is still running. Hit Join again when that one is done.", true);
+				return;
+			}
+			InstallFromInput(mapId);
+			// The join picks itself back up once the map is in. See the top of RenderFriendsTab.
+			resumeJoin_ = codeRaw;
+			resumeRoom_ = roomCode;
+			resumeMapId_ = mapId;
+			resumeSince_ = ImGui::GetTime();
+			SetStatus("You don't have this map yet. Installing it, then joining by itself.");
 			return;
 		}
 	}
+	resumeJoin_.clear();
+	resumeRoom_.clear();
+
+	// A password typed for one host is never sent to a different one.
+	const std::string destination = roomCode.empty() ? code : "room " + roomCode;
+	if (!joinPasswordFor_.empty() && joinPasswordFor_ != destination) joinPassword_.clear();
+	joinPasswordFor_ = Trim(joinPassword_).empty() ? std::string() : destination;
 	// Rocket League protects a hosted game with whatever password the host last used for a private match.
 	// Nearly always that's nothing, but when it isn't, the friend has to send the same one.
 	std::string password;
@@ -1557,7 +1762,9 @@ void WorkshopMaps::FindPublicIp()
 	CurlRequest req;
 	req.url = "https://api.ipify.org";
 	req.verb = "GET";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this](int code, std::string data) {
+		JobDone done;
 		std::string ip = Trim(data);
 		bool ok = code == 200 && !ip.empty() && ip.size() < 46 && std::all_of(ip.begin(), ip.end(), [](unsigned char c) {
 			return std::isxdigit(c) || c == '.' || c == ':';
@@ -1572,7 +1779,9 @@ void WorkshopMaps::FindPublicIp()
 void WorkshopMaps::TryOpenPort()
 {
 	SetStatus("Asking your router to open port 7777...");
+	BeginJob();
 	std::thread([this]() {
+		JobDone done;
 		// Find this PC's address on the home network.
 		std::wstring localIp;
 		WSADATA wsa{};
@@ -1600,7 +1809,7 @@ void WorkshopMaps::TryOpenPort()
 
 		const char* failText = "Your router wouldn't open the port automatically. You'll need to forward UDP port 7777 by hand, or use a virtual LAN app.";
 		HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-		bool ok = false;
+		bool ok = false, taken = false;
 		IUPnPNAT* nat = nullptr;
 		if (SUCCEEDED(CoCreateInstance(__uuidof(UPnPNAT), nullptr, CLSCTX_ALL, __uuidof(IUPnPNAT), (void**)&nat)) && nat)
 		{
@@ -1610,9 +1819,22 @@ void WorkshopMaps::TryOpenPort()
 				BSTR proto = SysAllocString(L"UDP");
 				BSTR client = SysAllocString(localIp.c_str());
 				BSTR desc = SysAllocString(L"Workshop Maps 2.0");
+				// If the port is already forwarded, look at where it goes before touching it. A rule pointing at
+				// this PC is fine as it is. A rule pointing at another device is somebody else's and stays.
+				IStaticPortMapping* existing = nullptr;
+				if (SUCCEEDED(mappings->get_Item(kPort, proto, &existing)) && existing)
+				{
+					BSTR target = nullptr;
+					if (SUCCEEDED(existing->get_InternalClient(&target)) && target)
+					{
+						if (localIp == target) ok = true;
+						else taken = true;
+						SysFreeString(target);
+					}
+					existing->Release();
+				}
 				IStaticPortMapping* mapping = nullptr;
-				mappings->Remove(kPort, proto); // clear a stale mapping pointing at another PC
-				if (SUCCEEDED(mappings->Add(kPort, proto, kPort, client, VARIANT_TRUE, desc, &mapping)) && mapping)
+				if (!ok && !taken && SUCCEEDED(mappings->Add(kPort, proto, kPort, client, VARIANT_TRUE, desc, &mapping)) && mapping)
 				{
 					ok = true;
 					mapping->Release();
@@ -1626,6 +1848,7 @@ void WorkshopMaps::TryOpenPort()
 		}
 		if (SUCCEEDED(init)) CoUninitialize();
 		if (ok) SetStatus("Router port 7777 is open. Friends should be able to join with your code.");
+		else if (taken) SetStatus("Your router already sends port 7777 to another device on your network, so it was left alone. Use a room code or Radmin instead.", true);
 		else SetStatus(failText, true);
 	}).detach();
 }
@@ -2008,7 +2231,11 @@ void WorkshopMaps::FetchThumb(int id, const std::string& url)
 	if (fs::exists(file, ec) && fs::file_size(file, ec) > 0)
 	{
 		// Downloaded by an older version that only kept the full picture.
-		std::thread(shrink).detach();
+		BeginJob();
+		std::thread([shrink]() {
+			JobDone done;
+			shrink();
+		}).detach();
 		return;
 	}
 
@@ -2018,7 +2245,9 @@ void WorkshopMaps::FetchThumb(int id, const std::string& url)
 	req.url = url;
 	req.verb = "GET";
 	req.headers["User-Agent"] = kUserAgent;
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, part.wstring(), [this, id, file, part, shrink](int code, std::wstring) {
+		JobDone done;
 		std::error_code ec;
 		const auto size = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
 		bool ok = code == 200 && size > 0 && size < 8 * 1024 * 1024;
@@ -2046,6 +2275,11 @@ std::shared_ptr<ImageWrapper> WorkshopMaps::GetThumb(int id, const std::string& 
 	if (id <= 0 || url.empty()) return nullptr;
 	if (auto it = thumbs_.find(id); it != thumbs_.end()) return it->second;
 	if (!mayDownload) return nullptr;
+	{
+		// A picture that couldn't be read and shrunk isn't shown full size either.
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (smallFailed_.count(id)) return nullptr;
+	}
 
 	const fs::path file = gameWrapper->GetDataFolder() / "workshopmaps" / "thumbs" / (std::to_string(id) + ".jpg");
 	std::error_code ec;
@@ -2370,7 +2604,9 @@ void WorkshopMaps::LoadRelays()
 	CurlRequest req;
 	req.url = kRelaysUrl;
 	req.verb = "GET";
+	BeginJob();
 	HttpWrapper::SendCurlRequest(req, [this](int code, std::string data) {
+		JobDone done;
 		if (code != 200 || data.size() > 8000) return;
 		// One server per line: name, address, port, separated by tabs. Lines starting with # are notes.
 		std::vector<RelayServer> list;
@@ -2418,28 +2654,47 @@ void WorkshopMaps::StartRoom(const MapEntry& map)
 	}
 	const int players = std::clamp(hostPlayers_, 2, 8) & ~1;
 	const bool isPublic = roomPublic_;
+	roomIsPublic_ = isPublic;
 	const std::string mapId = map.id, mapName = map.name;
-	gameWrapper->Execute([this, relays, players, isPublic, mapId, mapName](GameWrapper*) {
+	// The map file's size goes along, so a friend's plugin can tell when their copy is a different version.
+	// A .udk is renamed to .upk when it's hosted, which is why the size is looked up both ways.
+	std::error_code ec;
+	fs::path upk = map.file;
+	upk.replace_extension(".upk");
+	auto size = fs::file_size(map.file, ec);
+	if (ec) { ec.clear(); size = fs::file_size(upk, ec); }
+	const long long mapBytes = ec ? 0 : (long long)size;
+	gameWrapper->Execute([this, relays, players, isPublic, mapId, mapName, mapBytes](GameWrapper*) {
 		UnrealStringWrapper playerName = gameWrapper->GetPlayerName();
 		const std::string hostName = playerName.IsNull() ? std::string("Someone") : playerName.ToString();
-		room_.Start(relays, isPublic, players, mapId, hostName, mapName, kPort);
+		room_.Start(relays, isPublic, players, mapId, hostName, mapName, kPort, mapBytes);
 	});
 }
 
 // Looks a room code up on the room servers. When one of them knows it, the UI thread connects on its next frame.
-void WorkshopMaps::JoinRoom(const std::string& code)
+// `only` narrows the search to one server: a room picked off the public list is asked for on the server that
+// listed it, since two servers could each have a room with the same code.
+void WorkshopMaps::JoinRoom(const std::string& code, std::vector<RelayServer> only)
 {
 	if (roomJoinState_.exchange(1) == 1) return;
-	std::vector<RelayServer> relays;
+	std::vector<RelayServer> relays = std::move(only);
+	if (relays.empty())
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		relays = relays_;
 	}
+	BeginJob();
 	std::thread([this, relays, code]() {
+		JobDone done;
 		const RoomTicket ticket = RoomLookup(relays, code);
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			if (ticket.ok) pendingJoin_ = ticket.address + (ticket.mapId.empty() ? "" : "/" + ticket.mapId);
+			if (ticket.ok)
+			{
+				pendingJoin_ = ticket.address + (ticket.mapId.empty() ? "" : "/" + ticket.mapId);
+				pendingJoinRoom_ = code;
+				pendingJoinBytes_ = ticket.mapBytes;
+			}
 			roomJoinError_ = ticket.ok ? std::string() : ticket.error;
 		}
 		roomJoinState_ = ticket.ok ? 0 : 2;
@@ -2454,7 +2709,9 @@ void WorkshopMaps::RefreshPublicRooms()
 		std::lock_guard<std::mutex> lock(mutex_);
 		relays = relays_;
 	}
+	BeginJob();
 	std::thread([this, relays]() {
+		JobDone done;
 		bool reached = false;
 		std::vector<PublicRoom> rooms = RoomList(relays, reached);
 		{
@@ -2463,6 +2720,16 @@ void WorkshopMaps::RefreshPublicRooms()
 		}
 		roomListState_ = reached ? 2 : 3;
 	}).detach();
+}
+
+// The map picked for hosting is remembered by its file, not by its place in the list. Hosting a map moves it
+// up the "recently played" order, and a remembered row number would then point at some other map.
+void WorkshopMaps::ResolveHostMap(const std::vector<MapEntry>& maps)
+{
+	for (int i = 0; i < (int)maps.size(); ++i)
+		if (maps[i].file.string() == hostMapFile_) { hostMap_ = i; return; }
+	if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
+	if (!maps.empty()) hostMapFile_ = maps[hostMap_].file.string();
 }
 
 // Hosting screen: the map, mode and player count.
@@ -2506,6 +2773,7 @@ void WorkshopMaps::RenderHostMapPicker(const std::vector<MapEntry>& maps)
 		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
 	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
 	ImGui::PopItemWidth();
+	hostMapFile_ = maps[hostMap_].file.string();
 }
 
 // Hosting screen: the heads up for maps a friend's plugin can't download by itself.
@@ -2555,8 +2823,9 @@ void WorkshopMaps::RenderJoinPasswordHelp()
 	ImGui::BulletText("Best: the host clears it once (the steps are on their hosting screen).");
 	ImGui::BulletText("Or the host tells you that old password and you type it here, then Join again:");
 	ImGui::PushItemWidth(200);
-	ImGui::InputTextWithHint("##joinpw", "Host's old password", &joinPassword_);
+	if (ImGui::InputTextWithHint("##joinpw", "Host's old password", &joinPassword_)) joinPasswordFor_.clear();   // typed fresh, so it goes with the next host joined
 	ImGui::PopItemWidth();
+	ImGui::TextDisabled("Only sent to the host you join next. Letters and numbers work best.");
 }
 
 // Joining with a room code: type it, or pick a room off the public list.
@@ -2607,7 +2876,7 @@ void WorkshopMaps::RenderRoomJoin(bool busy)
 			else if (PrimaryButton("Join") && joining != 1)
 			{
 				roomCodeBuf_ = room.code;
-				JoinRoom(room.code);
+				JoinRoom(room.code, { room.relay });
 			}
 			ImGui::SameLine();
 			ImGui::Text("%s is hosting %s", room.hostName.empty() ? "Someone" : room.hostName.c_str(),
@@ -2629,7 +2898,7 @@ void WorkshopMaps::RenderRoomHost(const std::vector<MapEntry>& maps, bool busy)
 		ImGui::TextDisabled("Install a map on the Workshop Maps or Browse tab first.");
 		return;
 	}
-	if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
+	ResolveHostMap(maps);
 	const int state = room_.GetState();
 
 	if (state == RoomHost::Open)
@@ -2661,13 +2930,14 @@ void WorkshopMaps::RenderRoomHost(const std::vector<MapEntry>& maps, bool busy)
 		const int players = room_.Players();
 		if (players <= 1) ImGui::TextUnformatted("Just you so far.");
 		else ImGui::Text("%d players in the room, counting you.", players);
-		ImGui::TextDisabled("%s server  |  %s", room_.Region().c_str(), roomPublic_ ? "public room" : "private room");
+		ImGui::TextDisabled("%s server  |  %s", room_.Region().c_str(), roomIsPublic_ ? "public room, anyone can see it in the room list" : "not listed, only people with the code get in");
 		ImGui::TextWrapped("Send the code to your friends. They open this tab, pick \"I'm joining\", type it and hit Join. "
 			"\"Copy invite\" is the code plus setup steps, for friends who don't have the plugin yet.");
 		ImGui::Spacing();
 		if (ImGui::Button("Close room")) room_.RequestStop();
 		ImGui::SameLine();
 		ImGui::TextDisabled("Friends in the game get dropped. Leaving the map closes it too.");
+		ImGui::TextWrapped("The game runs on your PC, so it ends for everyone when you leave or close Rocket League.");
 		RenderHostMapWarning(maps, busy);
 		RenderHostPasswordHelp();
 		return;
@@ -2677,7 +2947,7 @@ void WorkshopMaps::RenderRoomHost(const std::vector<MapEntry>& maps, bool busy)
 	RenderHostMapPicker(maps);
 	if (ToggleButton("Public room", roomPublic_)) roomPublic_ = !roomPublic_;
 	ImGui::SameLine();
-	ImGui::TextDisabled(roomPublic_ ? "Anyone with the plugin can see it in the room list and join." : "Only people you give the code to can join.");
+	ImGui::TextDisabled(roomPublic_ ? "Anyone with the plugin can see it in the room list and join." : "Not listed. Only people you give the code to can join.");
 	RenderHostMapWarning(maps, busy);
 
 	SectionTitle("STEP 2: OPEN THE ROOM");
@@ -2738,12 +3008,35 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	// A room code was looked up and found: connect to it.
 	LoadRelays();
 	{
-		std::string found;
+		std::string found, foundRoom;
+		long long foundBytes = 0;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			found.swap(pendingJoin_);
+			foundRoom.swap(pendingJoinRoom_);
+			foundBytes = pendingJoinBytes_;
+			pendingJoinBytes_ = 0;
 		}
-		if (!found.empty()) JoinGame(found);
+		if (!found.empty()) JoinGame(found, foundRoom, foundBytes);
+	}
+	// A join that stopped to install the map: carry on with it now the install is over.
+	if (!resumeJoin_.empty() && !busy)
+	{
+		std::string join, room;
+		join.swap(resumeJoin_);
+		room.swap(resumeRoom_);
+		bool have = false;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			for (const MapEntry& m : maps_) if (m.id == resumeMapId_) have = true;
+		}
+		// Not installed means the install failed, and its message is already on screen. Too long ago means
+		// the player has moved on, and joining out of nowhere would be a surprise.
+		if (have && ImGui::GetTime() - resumeSince_ < 15 * 60.0)
+		{
+			if (!room.empty()) JoinRoom(room);   // a room is looked up again, the first lookup has run out by now
+			else JoinGame(join);
+		}
 	}
 	if (friendsWay_ == 0)
 	{
@@ -2833,7 +3126,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::TextDisabled("Install a map on the Workshop Maps or Browse tab first.");
 		return;
 	}
-	if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
+	ResolveHostMap(maps);
 
 	SectionTitle("STEP 1: GET EVERYONE ON THE SAME NETWORK");
 	if (vlans.empty())
@@ -3149,9 +3442,15 @@ void WorkshopMaps::RenderBody()
 			if (PrimaryButton("Install textures")) DownloadTextures();
 			ImGui::SameLine();
 			if (ImGui::Button("Download in browser"))
+			{
 				ShellExecuteA(nullptr, "open", kTexturesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+				textureWatch_ = true;
+				textureWatchSince_ = ImGui::GetTime();
+				textureWatchFrom_ = fs::file_time_type::clock::now();
+			}
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Backup plan. Download the zip and the plugin installs it from your Downloads folder by itself.");
+				ImGui::SetTooltip("Backup plan. Download the zip, and for the next 20 minutes the plugin picks it up from your Downloads folder by itself.");
+			if (textureWatch_) ImGui::TextDisabled("Watching your Downloads folder for the textures zip...");
 		}
 		PollTextureZip();
 	}
@@ -3365,8 +3664,15 @@ void WorkshopMaps::RenderBody()
 			{
 				std::error_code ec;
 				const fs::path root = MapsDir();
-				if (!map.folder.empty() && map.folder != root && map.folder.parent_path() == root)
-					fs::remove_all(map.folder, ec);
+				const bool ownFolder = !map.folder.empty() && map.folder != root && map.folder.parent_path() == root;
+				if (ownFolder && fs::exists(map.folder / "mapname.txt", ec))
+					fs::remove_all(map.folder, ec);   // a folder the plugin made: it holds this map and nothing else
+				else if (ownFolder)
+				{
+					// Someone else made this folder and it may hold more than this one map, so it's moved, not wiped.
+					if (MoveToBackup(map.folder)) SetStatus("That folder wasn't made by the plugin, so it was moved to " + BackupDir().string() + " in case anything else was in it.");
+					else SetStatus("Couldn't move that map's folder. If the map is loaded right now, leave it and try again.", true);
+				}
 				else
 					fs::remove(map.file, ec);
 				confirmDeletePath_.clear();
@@ -3414,15 +3720,22 @@ void WorkshopMaps::RenderBody()
 			ImGui::PushID(1000 + i);
 			if (!busy && ImGui::SmallButton("Install"))
 			{
-				std::string error;
-				std::string name = zips[i].file.stem().string();
-				if (InstallZip(zips[i].file, name, error))
-				{
+				// Unpacking a big map takes a while, so it runs in the background and the window stays usable.
+				const fs::path file = zips[i].file;
+				const std::string name = file.stem().string();
+				busy_ = true;
+				progress_ = 0.f;
+				SetStatus("Unpacking " + name + "...");
+				BeginJob();
+				std::thread([this, file, name]() {
+					JobDone done;
+					std::string error;
+					const bool ok = InstallZip(file, name, error);
+					busy_ = false;
+					if (!ok) { SetStatus(error, true); return; }
 					RefreshMaps();
 					SetStatus("Installed " + name + ". Hit Play next to it in the list.");
-				}
-				else
-					SetStatus(error, true);
+				}).detach();
 			}
 			ImGui::SameLine();
 			ImGui::TextUnformatted(zips[i].name.c_str());
@@ -3478,6 +3791,7 @@ void WorkshopMaps::RenderBody()
 
 	ImGui::Spacing();
 	ImGui::TextDisabled("Workshop Maps 2.0  build %d", WM_BUILD);
+#ifndef WM_NO_SELF_UPDATE
 	if (WM_BUILD > 0)
 	{
 		ImGui::SameLine();
@@ -3496,6 +3810,7 @@ void WorkshopMaps::RenderBody()
 			ImGui::TextColored(kWarn, "Couldn't check. Try again in a minute.");
 		}
 	}
+#endif
 	ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - 150);
 	if (ImGui::SmallButton("Support the plugin"))
 		ShellExecuteA(nullptr, "open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);

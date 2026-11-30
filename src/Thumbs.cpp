@@ -10,7 +10,7 @@
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO
-#define STBI_MAX_DIMENSIONS 8192
+#define STBI_MAX_DIMENSIONS 4096
 #include "stb/stb_image.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -37,7 +37,7 @@ bool MakeSmallPicture(const std::filesystem::path& from, const std::filesystem::
 		if (!in) return false;
 		in.seekg(0, std::ios::end);
 		const std::streamoff size = in.tellg();
-		if (size <= 0 || size > 16 * 1024 * 1024) return false;
+		if (size <= 0 || size > 8 * 1024 * 1024) return false;
 		in.seekg(0, std::ios::beg);
 		file.resize(static_cast<size_t>(size));
 		in.read(reinterpret_cast<char*>(file.data()), size);
@@ -46,7 +46,7 @@ bool MakeSmallPicture(const std::filesystem::path& from, const std::filesystem::
 
 	int w = 0, h = 0, channels = 0;
 	if (!stbi_info_from_memory(file.data(), static_cast<int>(file.size()), &w, &h, &channels)) return false;
-	if (w < 1 || h < 1 || w > 8192 || h > 8192) return false;
+	if (w < 1 || h < 1 || w > 4096 || h > 4096) return false;   // 4096 x 4096 is 48 MB unpacked, and three can be going at once
 	unsigned char* pixels = stbi_load_from_memory(file.data(), static_cast<int>(file.size()), &w, &h, &channels, 3);
 	if (!pixels) return false;
 
