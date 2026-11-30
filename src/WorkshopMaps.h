@@ -6,6 +6,7 @@
 
 #include <functional>
 #include "bakkesmod/wrappers/ImageWrapper.h"
+#include "RoomClient.h"
 
 #include <atomic>
 #include <chrono>
@@ -113,6 +114,16 @@ private:
 	bool MoveToBackup(const std::filesystem::path& what);
 	int CleanDuplicates();
 	void RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy);
+	void RenderRoomHost(const std::vector<MapEntry>& maps, bool busy);
+	void RenderRoomJoin(bool busy);
+	void RenderHostMapPicker(const std::vector<MapEntry>& maps);
+	void RenderHostMapWarning(const std::vector<MapEntry>& maps, bool busy);
+	void RenderHostPasswordHelp();
+	void RenderJoinPasswordHelp();
+	void LoadRelays();
+	void StartRoom(const MapEntry& map);
+	void JoinRoom(const std::string& code);
+	void RefreshPublicRooms();
 	void HostGame(const MapEntry& map);
 	void JoinGame(const std::string& code);
 	void FindPublicIp();
@@ -200,6 +211,13 @@ private:
 	std::atomic<bool> updating_{ false };
 	std::atomic<bool> updated_{ false };
 	std::string joinBuf_;
+	int friendsWay_ = 0;                              // Play with Friends: 0 room code, 1 Radmin, same house or router
+	bool roomPublic_ = false;                         // list the next room for everyone to see
+	std::string roomCodeBuf_;                         // room code typed on the joining screen
+	bool relaysAsked_ = false;                        // the room server list has been requested this session
+	RoomHost room_;                                   // the room this PC is hosting, if any
+	std::atomic<int> roomJoinState_{ 0 };             // looking a room code up: 0 idle, 1 looking, 2 didn't work
+	std::atomic<int> roomListState_{ 0 };             // public room list: 0 not asked, 1 asking, 2 got it, 3 couldn't reach the server
 	std::string joinPassword_;         // only needed when the host has an old private match password saved
 	std::string shareIp_;              // guarded by mutex_ when written off the UI thread
 
@@ -216,6 +234,10 @@ private:
 	std::filesystem::path replaceOld_;                          // that old copy
 	std::vector<std::pair<std::string, std::filesystem::path>> replaced_;   // old map file, folder of the fresh copy
 	std::string beaconReply_;                                   // what a hosting PC answers when someone searches the network
+	std::vector<RelayServer> relays_;                           // room servers, a built-in one until the list from GitHub arrives
+	std::string roomJoinError_;                                 // why the last room code didn't work
+	std::string pendingJoin_;                                   // a room was found, the UI thread connects to it on its next frame
+	std::vector<PublicRoom> publicRooms_;                       // what the last look at the public room list turned up
 	std::vector<FoundGame> foundGames_;                         // games the last network search turned up
 	std::string localIp_;                                       // this PC's address on the home router, for friends in the same house
 	std::vector<std::pair<std::string, std::string>> vlans_;    // virtual LAN app name, this PC's address in it

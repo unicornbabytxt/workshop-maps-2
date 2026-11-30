@@ -30,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.9.2", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.10.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -55,6 +55,8 @@ namespace
 #endif
 	// Built files are published to the "dist" branch of the repo by GitHub Actions.
 	// The Browse tab's map list. It lives in the repo so it can be refreshed without shipping a new build.
+	// Room servers for Play with Friends. Also in the repo, so a server can be added or moved without a new build.
+	const char* kRelaysUrl = "https://raw.githubusercontent.com/unicornbabytxt/workshop-maps-2/main/data/relays.tsv";
 	const char* kCatalogUrl = "https://raw.githubusercontent.com/unicornbabytxt/workshop-maps-2/main/data/maps.tsv";
 	// Same version file as below, read through GitHub's API. No cache in front of it, so it's right the second a build lands.
 	const char* kUpdateApiUrl = "https://api.github.com/repos/unicornbabytxt/workshop-maps-2/contents/version.txt?ref=dist";
@@ -460,6 +462,11 @@ void WorkshopMaps::onLoad()
 
 	cvarManager->registerNotifier("wm_spawnball", [this](std::vector<std::string>) { SpawnBall(); },
 		"Spawn a ball above your car (host or solo only)", PERMISSION_ALL);
+
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		relays_ = { { "US East", "167.172.254.51", 7700 } };
+	}
 
 	EnsureAutoload();
 	LoadState();
@@ -1298,6 +1305,7 @@ void WorkshopMaps::HostTick(int generation, int waited, bool freeRoam)
 		if (!freeRoamMap_.empty() || waited > 240)
 		{
 			beaconOn_ = false;
+			room_.RequestStop();
 			return;
 		}
 	}
@@ -1307,6 +1315,7 @@ void WorkshopMaps::HostTick(int generation, int waited, bool freeRoam)
 		if (map != freeRoamMap_)
 		{
 			beaconOn_ = false;   // the host moved on to another map, this game is over
+			room_.RequestStop();
 			return;
 		}
 		if (freeRoam)
@@ -1488,6 +1497,7 @@ void WorkshopMaps::FindLocalGames()
 // The plugin is being turned off: stop answering network searches and give that thread a moment to finish.
 void WorkshopMaps::onUnload()
 {
+	room_.Stop();
 	beaconOn_ = false;
 	for (int i = 0; i < 20 && beaconThread_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
@@ -1534,6 +1544,7 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw)
 		if (c > 32 && c < 127 && c != '?' && c != '/' && c != '\\' && c != '#' && c != '"' && password.size() < 32) password += (char)c;
 	std::string command = "start " + code + "/?Lan?Password=" + password;
 	beaconOn_ = false;   // joining someone else, so this PC isn't a host any more
+	room_.RequestStop();
 	gameWrapper->Execute([this, command](GameWrapper*) {
 		++freeRoamGen_;
 		gameWrapper->ExecuteUnrealCommand(command);
@@ -2351,9 +2362,364 @@ void WorkshopMaps::RenderBrowseTab(const std::vector<MapEntry>& maps, bool busy)
 		ShellExecuteA(nullptr, "open", kSite, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// The room server list. A built-in server works out of the box, this swaps in the current list from GitHub.
+void WorkshopMaps::LoadRelays()
+{
+	if (relaysAsked_) return;
+	relaysAsked_ = true;
+	CurlRequest req;
+	req.url = kRelaysUrl;
+	req.verb = "GET";
+	HttpWrapper::SendCurlRequest(req, [this](int code, std::string data) {
+		if (code != 200 || data.size() > 8000) return;
+		// One server per line: name, address, port, separated by tabs. Lines starting with # are notes.
+		std::vector<RelayServer> list;
+		std::string line;
+		data += "\n";
+		for (char ch : data)
+		{
+			if (ch != '\n') { if (ch != '\r') line += ch; continue; }
+			std::vector<std::string> cols;
+			std::string piece;
+			for (char c : line)
+			{
+				if (c == '\t') { cols.push_back(piece); piece.clear(); }
+				else piece += c;
+			}
+			cols.push_back(piece);
+			const bool note = line.empty() || line[0] == '#';
+			line.clear();
+			if (note || cols.size() < 3 || list.size() >= 12) continue;
+			RelayServer server;
+			for (unsigned char c : cols[0]) if (c >= 32 && c < 127 && server.name.size() < 24) server.name += (char)c;
+			server.ip = Trim(cols[1]);
+			const std::string port = Trim(cols[2]);
+			in_addr parsed{};
+			if (server.ip.size() > 15 || inet_pton(AF_INET, server.ip.c_str(), &parsed) != 1) continue;
+			if (port.empty() || port.size() > 5 || !std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c); })) continue;
+			server.port = std::stoi(port);
+			if (server.port < 1 || server.port > 65535) continue;
+			list.push_back(server);
+		}
+		if (list.empty()) return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		relays_ = std::move(list);
+	});
+}
+
+// Opens a room for the map that's being hosted. Friends then get in with a short code, through the room
+// server, with no Radmin and no router setup on anyone's side.
+void WorkshopMaps::StartRoom(const MapEntry& map)
+{
+	std::vector<RelayServer> relays;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		relays = relays_;
+	}
+	const int players = std::clamp(hostPlayers_, 2, 8) & ~1;
+	const bool isPublic = roomPublic_;
+	const std::string mapId = map.id, mapName = map.name;
+	gameWrapper->Execute([this, relays, players, isPublic, mapId, mapName](GameWrapper*) {
+		UnrealStringWrapper playerName = gameWrapper->GetPlayerName();
+		const std::string hostName = playerName.IsNull() ? std::string("Someone") : playerName.ToString();
+		room_.Start(relays, isPublic, players, mapId, hostName, mapName, kPort);
+	});
+}
+
+// Looks a room code up on the room servers. When one of them knows it, the UI thread connects on its next frame.
+void WorkshopMaps::JoinRoom(const std::string& code)
+{
+	if (roomJoinState_.exchange(1) == 1) return;
+	std::vector<RelayServer> relays;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		relays = relays_;
+	}
+	std::thread([this, relays, code]() {
+		const RoomTicket ticket = RoomLookup(relays, code);
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (ticket.ok) pendingJoin_ = ticket.address + (ticket.mapId.empty() ? "" : "/" + ticket.mapId);
+			roomJoinError_ = ticket.ok ? std::string() : ticket.error;
+		}
+		roomJoinState_ = ticket.ok ? 0 : 2;
+	}).detach();
+}
+
+void WorkshopMaps::RefreshPublicRooms()
+{
+	if (roomListState_.exchange(1) == 1) return;
+	std::vector<RelayServer> relays;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		relays = relays_;
+	}
+	std::thread([this, relays]() {
+		bool reached = false;
+		std::vector<PublicRoom> rooms = RoomList(relays, reached);
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			publicRooms_ = std::move(rooms);
+		}
+		roomListState_ = reached ? 2 : 3;
+	}).detach();
+}
+
+// Hosting screen: the map, mode and player count.
+void WorkshopMaps::RenderHostMapPicker(const std::vector<MapEntry>& maps)
+{
+	ImGui::PushItemWidth(300);
+	// Typing here narrows the list and jumps straight to the first map that fits.
+	const bool typed = ImGui::InputTextWithHint("##hostsearch", "Search your maps", &hostFilter_);
+	const std::string hostFilter = Lower(Trim(hostFilter_));
+	if (typed && !hostFilter.empty())
+		for (int i = 0; i < (int)maps.size(); ++i)
+			if (Lower(maps[i].name).find(hostFilter) != std::string::npos) { hostMap_ = i; break; }
+	if (ImGui::BeginCombo("Map", maps[hostMap_].name.c_str()))
+	{
+		int listed = 0;
+		for (int i = 0; i < (int)maps.size(); ++i)
+		{
+			if (!hostFilter.empty() && Lower(maps[i].name).find(hostFilter) == std::string::npos) continue;
+			++listed;
+			ImGui::PushID(i);
+			if (ImGui::Selectable(maps[i].name.c_str(), i == hostMap_)) hostMap_ = i;
+			ImGui::PopID();
+		}
+		if (listed == 0) ImGui::TextDisabled("No map matches that search.");
+		ImGui::EndCombo();
+	}
+	if (ToggleButton("Free roam", hostFreeRoam_)) hostFreeRoam_ = !hostFreeRoam_;
+	ImGui::SameLine();
+	ImGui::TextDisabled("For rings and obstacle maps with friends.");
+	if (hostFreeRoam_)
+	{
+		ImGui::TextWrapped("Game mode: Free roam. No clock, unlimited boost for everyone, and a goal doesn't stop play. "
+			"It still opens with one kickoff countdown, because the game only lets other players into a match.");
+		if (ToggleButton("Online Free Play rules", hostOnlineFreeplay_)) hostOnlineFreeplay_ = !hostOnlineFreeplay_;
+		ImGui::SameLine();
+		ImGui::TextDisabled("Experimental. Starts the game the way Rocket League's own Online Free Play does.");
+		if (hostOnlineFreeplay_)
+			ImGui::TextWrapped("Untested with a home-hosted game. If it acts up or friends can't get in, turn this off and host again.");
+	}
+	else
+		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
+	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
+	ImGui::PopItemWidth();
+}
+
+// Hosting screen: the heads up for maps a friend's plugin can't download by itself.
+void WorkshopMaps::RenderHostMapWarning(const std::vector<MapEntry>& maps, bool busy)
+{
+	if (maps[hostMap_].id.empty())
+	{
+		std::string matched;
+		const int matchedId = MatchCatalog(maps[hostMap_].name, matched);
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		if (matchedId > 0)
+			ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin, so your friends' plugin can't download it for them. "
+				"Reinstall it through the plugin once and it downloads for them automatically from then on.");
+		else
+			ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin and it isn't on bakkesplugins under this name, "
+				"so your friends' plugin can't download it for them. They need the same map file from you first.");
+		ImGui::PopStyleColor();
+		if (matchedId > 0)
+		{
+			if (!reinstallQueue_.empty() || busy) ImGui::TextDisabled("Reinstalling...");
+			else if (PrimaryButton("Reinstall it through the plugin")) QueueReinstall(std::to_string(matchedId), maps[hostMap_].file);
+			ImGui::SameLine();
+			ImGui::TextDisabled("Matched to: %s", matched.c_str());
+		}
+	}
+}
+
+void WorkshopMaps::RenderHostPasswordHelp()
+{
+	if (ImGui::TreeNode("Friends get \"Password does not match\"?"))
+	{
+		ImGui::TextWrapped("Good news first: that means they reached you. Rocket League is reusing a password from an old private match of yours. Clear it once:");
+		ImGui::BulletText("Leave this game and go to Play, then Custom Games.");
+		ImGui::BulletText("Start creating a private or local match and empty the Password box.");
+		ImGui::BulletText("Create the match, then leave it.");
+		ImGui::BulletText("Come back here and host again.");
+		ImGui::TextWrapped("Or skip all that and just tell your friends the old password. They can type it on their joining screen.");
+		ImGui::TreePop();
+	}
+}
+
+void WorkshopMaps::RenderJoinPasswordHelp()
+{
+	SectionTitle("GOT \"PASSWORD DOES NOT MATCH\"?");
+	ImGui::TextWrapped("That means you reached the host, so the hard part works. The host's game still has a password saved from an old private match. "
+		"Two ways to fix it:");
+	ImGui::BulletText("Best: the host clears it once (the steps are on their hosting screen).");
+	ImGui::BulletText("Or the host tells you that old password and you type it here, then Join again:");
+	ImGui::PushItemWidth(200);
+	ImGui::InputTextWithHint("##joinpw", "Host's old password", &joinPassword_);
+	ImGui::PopItemWidth();
+}
+
+// Joining with a room code: type it, or pick a room off the public list.
+void WorkshopMaps::RenderRoomJoin(bool busy)
+{
+	SectionTitle("TYPE THE ROOM CODE THE HOST GAVE YOU");
+	ImGui::PushItemWidth(140);
+	const bool enter = ImGui::InputTextWithHint("##roomcode", "Like 48213", &roomCodeBuf_,
+		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsDecimal);
+	ImGui::PopItemWidth();
+	ImGui::SameLine();
+	const int joining = roomJoinState_;
+	if (joining == 1) ImGui::TextDisabled("Looking for the room...");
+	else if (PrimaryButton("Join") || enter) JoinRoom(roomCodeBuf_);
+	if (joining == 2)
+	{
+		std::string error;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			error = roomJoinError_;
+		}
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		ImGui::TextWrapped("%s", error.c_str());
+		ImGui::PopStyleColor();
+	}
+	if (busy) ImGui::ProgressBar(progress_.load(), ImVec2(-1, 0));
+	ImGui::TextWrapped("Wait until the host is in the map, then hit Join. If you don't have the map, the plugin installs it first, then you hit Join again. "
+		"Nothing else to install and no router setup.");
+
+	SectionTitle("OR PICK A PUBLIC ROOM");
+	const int listing = roomListState_;
+	if (listing == 1) ImGui::TextDisabled("Looking for rooms...");
+	else if (ImGui::Button(listing == 0 ? "Show public rooms" : "Refresh")) RefreshPublicRooms();
+	if (listing == 3) ImGui::TextWrapped("Couldn't reach the room server. Check your internet and try again.");
+	if (listing == 2)
+	{
+		std::vector<PublicRoom> rooms;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			rooms = publicRooms_;
+		}
+		if (rooms.empty()) ImGui::TextDisabled("No public rooms are open right now.");
+		for (int i = 0; i < (int)rooms.size(); ++i)
+		{
+			const PublicRoom& room = rooms[i];
+			ImGui::PushID(4000 + i);
+			if (room.players >= room.maxPlayers && room.maxPlayers > 0) ImGui::TextDisabled("Full");
+			else if (PrimaryButton("Join") && joining != 1)
+			{
+				roomCodeBuf_ = room.code;
+				JoinRoom(room.code);
+			}
+			ImGui::SameLine();
+			ImGui::Text("%s is hosting %s", room.hostName.empty() ? "Someone" : room.hostName.c_str(),
+				room.mapName.empty() ? "a workshop map" : room.mapName.c_str());
+			ImGui::SameLine();
+			ImGui::TextDisabled("%d/%d  |  %s", room.players, room.maxPlayers, room.region.c_str());
+			ImGui::PopID();
+		}
+	}
+
+	RenderJoinPasswordHelp();
+}
+
+// Hosting with a room code: pick the map, hit one button, read the code out to your friends.
+void WorkshopMaps::RenderRoomHost(const std::vector<MapEntry>& maps, bool busy)
+{
+	if (maps.empty())
+	{
+		ImGui::TextDisabled("Install a map on the Workshop Maps or Browse tab first.");
+		return;
+	}
+	if (hostMap_ < 0 || hostMap_ >= (int)maps.size()) hostMap_ = 0;
+	const int state = room_.GetState();
+
+	if (state == RoomHost::Open)
+	{
+		const std::string code = room_.Code();
+		SectionTitle("YOUR ROOM IS OPEN");
+		ImGui::TextUnformatted("Room code:");
+		ImGui::SetWindowFontScale(2.4f);
+		ImGui::TextColored(kAccent, "%s", code.c_str());
+		ImGui::SetWindowFontScale(1.f);
+		if (PrimaryButton("Copy code"))
+		{
+			ImGui::SetClipboardText(code.c_str());
+			SetStatus("Room code copied. Send it to your friends.");
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Copy invite"))
+		{
+			const std::string invite =
+				"Join my Rocket League workshop map!\n"
+				"1. Get the Workshop Maps 2.0 plugin: " + std::string(kPluginDownloadUrl) + "\n"
+				"   Drop it in your BakkesMod plugins folder (BakkesMod > File > Open BakkesMod folder > plugins).\n"
+				"2. Launch Rocket League with anti-cheat off, press F6 and type: plugin load workshopmaps2\n"
+				"3. F2 > Plugins > Workshop Maps 2.0 > Open, go to Play with Friends, pick \"I'm joining\", type this room code and hit Join:\n"
+				+ code;
+			ImGui::SetClipboardText(invite.c_str());
+			SetStatus("Invite copied. Paste it to your friend.");
+		}
+		const int players = room_.Players();
+		if (players <= 1) ImGui::TextUnformatted("Just you so far.");
+		else ImGui::Text("%d players in the room, counting you.", players);
+		ImGui::TextDisabled("%s server  |  %s", room_.Region().c_str(), roomPublic_ ? "public room" : "private room");
+		ImGui::TextWrapped("Send the code to your friends. They open this tab, pick \"I'm joining\", type it and hit Join. "
+			"\"Copy invite\" is the code plus setup steps, for friends who don't have the plugin yet.");
+		ImGui::Spacing();
+		if (ImGui::Button("Close room")) room_.RequestStop();
+		ImGui::SameLine();
+		ImGui::TextDisabled("Friends in the game get dropped. Leaving the map closes it too.");
+		RenderHostMapWarning(maps, busy);
+		RenderHostPasswordHelp();
+		return;
+	}
+
+	SectionTitle("STEP 1: PICK THE MAP");
+	RenderHostMapPicker(maps);
+	if (ToggleButton("Public room", roomPublic_)) roomPublic_ = !roomPublic_;
+	ImGui::SameLine();
+	ImGui::TextDisabled(roomPublic_ ? "Anyone with the plugin can see it in the room list and join." : "Only people you give the code to can join.");
+	RenderHostMapWarning(maps, busy);
+
+	SectionTitle("STEP 2: OPEN THE ROOM");
+	if (state == RoomHost::Opening)
+	{
+		ImGui::TextDisabled("Getting a room code...");
+		return;
+	}
+	if (state == RoomHost::Failed)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		ImGui::TextWrapped("%s", room_.Error().c_str());
+		ImGui::PopStyleColor();
+	}
+	const int matchReady = MatchReadyState(maps[hostMap_].file);
+	bool go = false;
+	if (matchReady == 0)
+		ImGui::TextDisabled("Checking if this map can be hosted...");
+	else if (matchReady == 2)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+		ImGui::TextWrapped("This map isn't built for matches. It has no kickoff spot for the game to use, "
+			"and hosting it will probably crash Rocket League. Pick a different map to play with friends.");
+		ImGui::PopStyleColor();
+		go = ImGui::Button("Host anyway");
+	}
+	else
+		go = PrimaryButton("Host with a room code");
+	if (go)
+	{
+		HostGame(maps[hostMap_]);
+		StartRoom(maps[hostMap_]);
+		SetStatus("Hosting " + maps[hostMap_].name + ". Your room code shows up here in a moment.");
+	}
+	ImGui::TextWrapped("This loads the map and gives you a 5 digit code. Your friends type it on their \"I'm joining\" screen and they're in. "
+		"Nobody installs Radmin and nobody touches a router.");
+	RenderHostPasswordHelp();
+}
+
 void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy)
 {
-	ImGui::TextWrapped("One person hosts and everyone else joins with a code. Everybody needs this plugin and has to launch Rocket League with anti-cheat off.");
+	ImGui::TextWrapped("One person hosts and everyone else joins. Everybody needs this plugin and has to launch Rocket League with anti-cheat off.");
 	ImGui::Spacing();
 
 	// Pick a side first, so only the steps for that side show.
@@ -2362,7 +2728,29 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	if (friendsRole_ == 0 ? PrimaryButton("I'm hosting") : ImGui::Button("I'm hosting")) friendsRole_ = 0;
 	ImGui::SameLine();
 	if (friendsRole_ == 1 ? PrimaryButton("I'm joining") : ImGui::Button("I'm joining")) friendsRole_ = 1;
+	ImGui::TextUnformatted("How?");
+	ImGui::SameLine();
+	if (friendsWay_ == 0 ? PrimaryButton("Room code (easiest)") : ImGui::Button("Room code (easiest)")) friendsWay_ = 0;
+	ImGui::SameLine();
+	if (friendsWay_ == 1 ? PrimaryButton("Radmin, same house or router") : ImGui::Button("Radmin, same house or router")) friendsWay_ = 1;
 	ImGui::Separator();
+
+	// A room code was looked up and found: connect to it.
+	LoadRelays();
+	{
+		std::string found;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			found.swap(pendingJoin_);
+		}
+		if (!found.empty()) JoinGame(found);
+	}
+	if (friendsWay_ == 0)
+	{
+		if (friendsRole_ == 1) RenderRoomJoin(busy);
+		else RenderRoomHost(maps, busy);
+		return;
+	}
 
 	std::vector<std::pair<std::string, std::string>> vlans;
 	std::string ip, localIp;
@@ -2435,14 +2823,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::TextWrapped("Wait until the host is in the map, then hit Join. If you don't have the map, the plugin installs it first, then you hit Join again. "
 			"If joining fails right after an install, restart Rocket League once and try again.");
 
-		SectionTitle("GOT \"PASSWORD DOES NOT MATCH\"?");
-		ImGui::TextWrapped("That means you reached the host, so the hard part works. The host's game still has a password saved from an old private match. "
-			"Two ways to fix it:");
-		ImGui::BulletText("Best: the host clears it once (the steps are on their hosting screen).");
-		ImGui::BulletText("Or the host tells you that old password and you type it here, then Join again:");
-		ImGui::PushItemWidth(200);
-		ImGui::InputTextWithHint("##joinpw", "Host's old password", &joinPassword_);
-		ImGui::PopItemWidth();
+		RenderJoinPasswordHelp();
 		return;
 	}
 
@@ -2517,44 +2898,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 	}
 
 	SectionTitle("STEP 2: PICK THE MAP");
-	ImGui::PushItemWidth(300);
-	// Typing here narrows the list and jumps straight to the first map that fits.
-	const bool typed = ImGui::InputTextWithHint("##hostsearch", "Search your maps", &hostFilter_);
-	const std::string hostFilter = Lower(Trim(hostFilter_));
-	if (typed && !hostFilter.empty())
-		for (int i = 0; i < (int)maps.size(); ++i)
-			if (Lower(maps[i].name).find(hostFilter) != std::string::npos) { hostMap_ = i; break; }
-	if (ImGui::BeginCombo("Map", maps[hostMap_].name.c_str()))
-	{
-		int listed = 0;
-		for (int i = 0; i < (int)maps.size(); ++i)
-		{
-			if (!hostFilter.empty() && Lower(maps[i].name).find(hostFilter) == std::string::npos) continue;
-			++listed;
-			ImGui::PushID(i);
-			if (ImGui::Selectable(maps[i].name.c_str(), i == hostMap_)) hostMap_ = i;
-			ImGui::PopID();
-		}
-		if (listed == 0) ImGui::TextDisabled("No map matches that search.");
-		ImGui::EndCombo();
-	}
-	if (ToggleButton("Free roam", hostFreeRoam_)) hostFreeRoam_ = !hostFreeRoam_;
-	ImGui::SameLine();
-	ImGui::TextDisabled("For rings and obstacle maps with friends.");
-	if (hostFreeRoam_)
-	{
-		ImGui::TextWrapped("Game mode: Free roam. No clock, unlimited boost for everyone, and a goal doesn't stop play. "
-			"It still opens with one kickoff countdown, because the game only lets other players into a match.");
-		if (ToggleButton("Online Free Play rules", hostOnlineFreeplay_)) hostOnlineFreeplay_ = !hostOnlineFreeplay_;
-		ImGui::SameLine();
-		ImGui::TextDisabled("Experimental. Starts the game the way Rocket League's own Online Free Play does.");
-		if (hostOnlineFreeplay_)
-			ImGui::TextWrapped("Untested with a home-hosted game. If it acts up or friends can't get in, turn this off and host again.");
-	}
-	else
-		ImGui::Combo("Game mode", &hostMode_, kModeNames, IM_ARRAYSIZE(kModeNames));
-	ImGui::SliderInt("Max players", &hostPlayers_, 2, 8);
-	ImGui::PopItemWidth();
+	RenderHostMapPicker(maps);
 
 	SectionTitle("STEP 3: SEND YOUR FRIENDS THIS CODE");
 	if (Trim(ip).empty())
@@ -2586,26 +2930,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 			ImGui::SetClipboardText(invite.c_str());
 			SetStatus("Invite copied. Paste it to your friend.");
 		}
-		if (maps[hostMap_].id.empty())
-		{
-			std::string matched;
-			const int matchedId = MatchCatalog(maps[hostMap_].name, matched);
-			ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-			if (matchedId > 0)
-				ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin, so your friends' plugin can't download it for them. "
-					"Reinstall it through the plugin once and it downloads for them automatically from then on.");
-			else
-				ImGui::TextWrapped("Heads up: this map wasn't installed through the plugin and it isn't on bakkesplugins under this name, "
-					"so your friends' plugin can't download it for them. They need the same map file from you first.");
-			ImGui::PopStyleColor();
-			if (matchedId > 0)
-			{
-				if (!reinstallQueue_.empty() || busy) ImGui::TextDisabled("Reinstalling...");
-				else if (PrimaryButton("Reinstall it through the plugin")) QueueReinstall(std::to_string(matchedId), maps[hostMap_].file);
-				ImGui::SameLine();
-				ImGui::TextDisabled("Matched to: %s", matched.c_str());
-			}
-		}
+		RenderHostMapWarning(maps, busy);
 		ImGui::TextWrapped("Text it or Discord it to them. They open this tab, pick \"I'm joining\" and paste it there. "
 			"\"Copy invite\" is the same code plus setup steps, for friends who don't have the plugin yet.");
 	}
@@ -2629,16 +2954,7 @@ void WorkshopMaps::RenderFriendsTab(const std::vector<MapEntry>& maps, bool busy
 		ImGui::TextDisabled("You go first. Once you're in the map, your friends hit Join.");
 		ImGui::TextWrapped("Friends on your network (same house, or the same Radmin network) don't even need the code. They pick \"I'm joining\" and hit \"Find games on my network\".");
 	}
-	if (ImGui::TreeNode("Friends get \"Password does not match\"?"))
-	{
-		ImGui::TextWrapped("Good news first: that means they reached you. Rocket League is reusing a password from an old private match of yours. Clear it once:");
-		ImGui::BulletText("Leave this game and go to Play, then Custom Games.");
-		ImGui::BulletText("Start creating a private or local match and empty the Password box.");
-		ImGui::BulletText("Create the match, then leave it.");
-		ImGui::BulletText("Come back here and host again.");
-		ImGui::TextWrapped("Or skip all that and just tell your friends the old password. They can type it on their joining screen.");
-		ImGui::TreePop();
-	}
+	RenderHostPasswordHelp();
 }
 
 void WorkshopMaps::SetImGuiContext(uintptr_t ctx)
