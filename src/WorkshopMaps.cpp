@@ -30,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.10.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.10.1", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -800,6 +800,7 @@ void WorkshopMaps::LoadMap(const MapEntry& map)
 {
 	MarkPlayed(map);
 	beaconOn_ = false;
+	room_.RequestStop();   // and so is its room, or the code would keep working with no game behind it
 	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted game is over
 	if (freeplayMode_)
 	{
