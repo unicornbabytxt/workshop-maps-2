@@ -158,6 +158,12 @@ func TestTwoPlayersThroughARoom(t *testing.T) {
 	}
 	id1 := uint16(got[1])<<8 | uint16(got[2])
 
+	// One lookup lets one player in. Someone else at the same address needs a lookup of their own.
+	friend2.send(h.room, []byte("riding along"))
+	hostPC.wantNothing()
+	if f := join(t, friend2, control, h.code); f[1] != "GO" || f[4] != "2" {
+		t.Fatalf("second friend's lookup failed: %v", f)
+	}
 	friend2.send(h.room, []byte("hello from 2"))
 	got = hostPC.want(time.Second)
 	id2 := uint16(got[1])<<8 | uint16(got[2])
@@ -305,6 +311,7 @@ func TestLimits(t *testing.T) {
 	join(t, f1, control, h.code)
 	f1.send(h.room, []byte("a"))
 	hostPC.want(time.Second)
+	join(t, f2, control, h.code)
 	f2.send(h.room, []byte("b"))
 	hostPC.want(time.Second)
 	f3.send(h.room, []byte("c"))
@@ -461,5 +468,129 @@ func TestEndToEndWithAGameServer(t *testing.T) {
 				t.Fatalf("friend %d got %q, want %q", i, got, want)
 			}
 		}
+	}
+}
+
+// The current way to get a room: ask, get a pass back, ask again with the pass.
+func TestRoomNeedsAPassFromTheSameAddress(t *testing.T) {
+	s, control := testServer(t, func(c *Config) { c.PortMax = c.PortMin + 19 })
+	hostPC, other := newPeer(t), newPeer(t)
+	const ask = "WM2R|HOST|1|0|4|298|Andrew|Neon Heights Rings|"
+
+	hostPC.ask(control, ask, 512)
+	first := strings.Split(hostPC.want(time.Second), "|")
+	if len(first) != 3 || first[1] != "TRY" || len(first[2]) != 16 {
+		t.Fatalf("asking without a pass should hand one out, got %v", first)
+	}
+	if rooms, _, _ := s.Stats(); rooms != 0 {
+		t.Fatal("nothing should be set aside before the pass comes back")
+	}
+
+	// A made-up pass, or a real one used from somewhere else, gets no room.
+	hostPC.ask(control, ask+"0123456789abcdef", 512)
+	if got := hostPC.want(time.Second); !strings.HasPrefix(got, "WM2R|TRY|") {
+		t.Fatalf("a made-up pass should be refused, got %q", got)
+	}
+	other.ask(control, ask+first[2], 512)
+	if got := other.want(time.Second); !strings.HasPrefix(got, "WM2R|TRY|") {
+		t.Fatalf("a pass from another address should be refused, got %q", got)
+	}
+	if rooms, _, _ := s.Stats(); rooms != 0 {
+		t.Fatal("refused passes shouldn't make rooms")
+	}
+
+	// The real pass makes a room, and asking again gives the same room back.
+	hostPC.ask(control, ask+first[2], 512)
+	room := hostPC.want(time.Second)
+	if !strings.HasPrefix(room, "WM2R|ROOM|") {
+		t.Fatalf("expected a room, got %q", room)
+	}
+	hostPC.ask(control, ask+first[2], 512)
+	if again := hostPC.want(time.Second); again != room {
+		t.Fatalf("asking twice should give the same room: %q vs %q", room, again)
+	}
+	if rooms, _, _ := s.Stats(); rooms != 1 {
+		t.Fatalf("expected exactly one room, have %d", rooms)
+	}
+
+	// Rooms asked for the old way, with no pass, can only pile up so far while nobody checks in on them.
+	full := false
+	for i := 0; i < 15; i++ {
+		hostPC.ask(control, "WM2R|HOST|1|0|4|298|Andrew|Map", 512)
+		if hostPC.want(time.Second) == "WM2R|FULL" {
+			full = true
+			if i != 10 {
+				t.Fatalf("expected the 11th unchecked room to be refused, it was number %d", i+1)
+			}
+			break
+		}
+	}
+	if !full {
+		t.Fatal("unchecked rooms were never capped")
+	}
+}
+
+func TestPacketsAreCarriedWholeOrNotAtAll(t *testing.T) {
+	_, control := testServer(t, func(c *Config) { c.ClientRate = 1 << 20; c.TotalRate = 1 << 24 })
+	hostPC, friend := newPeer(t), newPeer(t)
+	h := host(t, hostPC, control, false, 4)
+	join(t, friend, control, h.code)
+
+	// Player -> host, right at the limit and one over.
+	friend.send(h.room, bytes.Repeat([]byte{'a'}, maxPacket))
+	got := hostPC.want(time.Second)
+	if len(got) != maxPacket+frameBytes {
+		t.Fatalf("a %d byte packet reached the host as %d bytes", maxPacket, len(got)-frameBytes)
+	}
+	id := uint16(got[1])<<8 | uint16(got[2])
+	friend.send(h.room, bytes.Repeat([]byte{'a'}, maxPacket+1))
+	hostPC.wantNothing()
+
+	// Host -> player, same two sizes. The biggest one used to arrive three bytes short.
+	hostPC.send(h.room, frame(id, strings.Repeat("b", maxPacket)))
+	if got := friend.want(time.Second); len(got) != maxPacket {
+		t.Fatalf("a %d byte packet reached the player as %d bytes", maxPacket, len(got))
+	}
+	hostPC.send(h.room, frame(id, strings.Repeat("b", maxPacket+1)))
+	friend.wantNothing()
+}
+
+func TestServerWideAndPacketCaps(t *testing.T) {
+	// Lots of tiny packets are capped by count, not just by size.
+	_, control := testServer(t, func(c *Config) { c.ClientPackets = 50 })
+	hostPC, friend := newPeer(t), newPeer(t)
+	h := host(t, hostPC, control, false, 4)
+	join(t, friend, control, h.code)
+	for i := 0; i < 500; i++ {
+		friend.send(h.room, []byte{'x'})
+	}
+	through := 0
+	for {
+		if _, _, ok := hostPC.recv(100 * time.Millisecond); !ok {
+			break
+		}
+		through++
+	}
+	if through == 0 || through > 130 {
+		t.Fatalf("expected roughly 100 of 500 tiny packets through, got %d", through)
+	}
+
+	// And the server as a whole only carries so much, however many players there are.
+	_, control = testServer(t, func(c *Config) { c.TotalRate = 2000; c.ClientRate = 1 << 20 })
+	hostPC, friend = newPeer(t), newPeer(t)
+	h = host(t, hostPC, control, false, 4)
+	join(t, friend, control, h.code)
+	for i := 0; i < 100; i++ {
+		friend.send(h.room, bytes.Repeat([]byte{'x'}, 400))
+	}
+	through = 0
+	for {
+		if _, _, ok := hostPC.recv(100 * time.Millisecond); !ok {
+			break
+		}
+		through++
+	}
+	if through == 0 || through > 14 {
+		t.Fatalf("expected roughly 10 of 100 packets within the server's budget, got %d", through)
 	}
 }
