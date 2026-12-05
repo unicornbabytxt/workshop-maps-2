@@ -131,6 +131,9 @@ private:
 	void FindPublicIp();
 	void TryOpenPort();
 	void SpawnBall();
+	void OnGameTick();
+	void KeepMapBoost();
+	void WatchResets();
 	void FixBallRing();
 	void RingNote(int stage, const std::string& text);
 	void StopRingFix(const std::string& why);
@@ -169,6 +172,7 @@ private:
 	std::string filterBuf_;
 	std::string confirmDeletePath_;
 	std::set<std::string> favorites_;                 // map file paths the player starred
+	std::map<std::string, int> mapBoost_;             // map file path -> boost to play it with: 1 normal, 2 unlimited (UI thread only)
 	std::map<std::string, long long> lastPlayed_;     // map file path -> when it was last played
 	std::string dismissedCrash_;                      // crash log the player already dismissed
 	std::string crashLog_;                            // newest crash log with a crash in it, empty if none to show
@@ -182,6 +186,17 @@ private:
 	bool hostFreeRoam_ = false;        // host with no clock and unlimited boost
 	bool hostOnlineFreeplay_ = false;  // free roam, but started with the settings the game's own Online Free Play uses
 	int freeRoamGen_ = 0;              // bumped to stop an older free roam loop (game thread only)
+	// Per-map boost, all on the game's own thread. LoadMap asks for a boost kind, and it takes hold once that map is up.
+	int boostPending_ = -1;            // boost kind waiting for its map to finish loading, -1 for none
+	int boostNow_ = 0;                 // boost kind being kept on the current map: 0 leave alone, 1 normal, 2 unlimited
+	std::string boostExpect_;          // name the map being loaded should show up under
+	std::string boostFrom_;            // map that was up when the load was asked for
+	std::string boostMap_;             // map boostNow_ belongs to
+	std::chrono::steady_clock::time_point boostPendingAt_{}, boostCheckedAt_{};
+	// For working out what a map does to everyone's cars when one player messes up in a hosted game.
+	std::map<std::string, Vector> watchLast_;   // player name -> where their car was on the last look
+	std::chrono::steady_clock::time_point watchAt_{};
+	std::set<int> ringLogged_;         // ring fix notes already written to the log on this map
 	std::string freeRoamMap_;          // the map free roam is running on
 	bool freeplayMode_ = false;
 	std::atomic<bool> ringFix_{ false };      // the "Ball height ring fix" switch
