@@ -197,6 +197,8 @@ private:
 	std::map<std::string, Vector> watchLast_;   // player name -> where their car was on the last look
 	std::chrono::steady_clock::time_point watchAt_{};
 	std::set<int> ringLogged_;         // ring fix notes already written to the log on this map
+	bool oldRingPluginOn_ = false;     // the old True Ball Height Indicator's own fix is switched on (UI thread only)
+	std::chrono::steady_clock::time_point oldRingCheckedAt_{};
 	std::string freeRoamMap_;          // the map free roam is running on
 	bool freeplayMode_ = false;
 	std::atomic<bool> ringFix_{ false };      // the "Ball height ring fix" switch

@@ -30,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.14.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.14.1", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -1747,7 +1747,7 @@ void WorkshopMaps::JoinGame(const std::string& codeRaw, const std::string& roomC
 			if (!sizeEc && (long long)myBytes != hostMapBytes)
 			{
 				SetStatus("You and the host have different versions of this map, and the game won't let you in like that. "
-					"Both of you: hit Reinstall next to it on the Workshop Maps tab, restart Rocket League, then try again.", true);
+					"Both of you: hit Reinstall next to it on the My Maps tab, restart Rocket League, then try again.", true);
 				return;
 			}
 		}
@@ -3779,7 +3779,7 @@ void WorkshopMaps::RenderBody()
 	}
 
 	if (!ImGui::BeginTabBar("##tabs")) return;
-	if (ImGui::BeginTabItem("Workshop Maps"))
+	if (ImGui::BeginTabItem("My Maps"))
 	{
 	// ---- Install by number ----
 	SectionTitle("INSTALL A MAP");
@@ -4058,16 +4058,23 @@ void WorkshopMaps::RenderBody()
 	ImGui::EndChild();
 
 	// ---- Known troublemaker ----
-	// True Ball Height Indicator (a 2020 plugin) shows up at the top of crash reports on the current game.
+	// True Ball Height Indicator (a 2020 plugin) shows up at the top of crash reports on the current game. The
+	// warning only shows while that plugin's own fix is switched on, so people who never use it don't see it.
 	{
-		std::error_code tbhEc;
-		if (fs::exists(gameWrapper->GetBakkesModPath() / "plugins" / "TrueBallHeightIndicator.dll", tbhEc))
+		const auto now = std::chrono::steady_clock::now();
+		if (now - oldRingCheckedAt_ > std::chrono::seconds(2))
 		{
-			ImGui::TextColored(kWarn, "Maps crashing? The True Ball Height Indicator plugin is a known cause on the current game.");
-			if (ImGui::SmallButton("Turn it off for this session"))
+			oldRingCheckedAt_ = now;
+			CVarWrapper old = cvarManager->getCvar("BallHeight_Enabled");
+			oldRingPluginOn_ = !old.IsNull() && old.getBoolValue();
+		}
+		if (oldRingPluginOn_)
+		{
+			ImGui::TextColored(kWarn, "The old True Ball Height Indicator plugin is on. It's a known cause of map crashes, and the ring fix above does the same job.");
+			if (ImGui::SmallButton("Switch the old one off"))
 			{
-				gameWrapper->Execute([this](GameWrapper*) { cvarManager->executeCommand("plugin unload trueballheightindicator"); });
-				SetStatus("Turned off True Ball Height Indicator until the game restarts. To keep it off, untick it in F2 > Plugins > Plugin Manager.");
+				oldRingPluginOn_ = false;
+				gameWrapper->Execute([this](GameWrapper*) { TurnOffOldRingPlugin(); });
 			}
 		}
 	}
