@@ -11,7 +11,8 @@ Install and play Rocket League workshop maps without the console. Type a map num
 
 ## Use it
 
-- Press F2 > Plugins > Workshop Maps 2.0 > Open Workshop Maps. Or bind a key to `togglemenu workshopmaps2`.
+- Press F3. The first time the plugin runs it puts its window on F3, as long as F3 isn't doing anything else. If F3 is already taken (the old Workshop Map Loader uses it), go to F2 > Plugins > Workshop Maps 2.0, pick a key and hit "Set key". The same box is in the plugin's own Settings.
+- Or press F2 > Plugins > Workshop Maps 2.0 > Open Workshop Maps.
 - Easiest way: open the Browse tab, find a map, hit Install.
 - Or find a map at https://bakkesplugins.com/maps. The number at the end of the page address is the map number.
 - Type the number (or paste the whole link), hit Install, then hit Play next to the map.
@@ -50,9 +51,9 @@ Hit Favorite on a map to pin it to the top of the list. Under your favorites, th
 
 ## Ball height ring
 
-On maps where you play on a raised floor, the game's own ring under the ball sits in the wrong spot. With "Ball height ring" on, the plugin draws its own ring under the ball at the height of the surface your car is driving on. It's sized from measurements of the game's ring: a thin outer ring the size of the ball, and a thick inner band in four pieces that shrinks as the ball goes up and closes into a small cross near the ceiling. The parts of the ring behind the ball or a car are hidden, the way the real one is. It learns the floor height as you drive, so it shows up after your wheels have touched the floor. If the ball is over a different level than you, the ring will be off.
+The game draws a ring on the floor under the ball: a thin outer circle, and inside it a thick band that shrinks as the ball goes up. On maps where you play on a raised floor the game still measures the ball's height from ground level, so the band always looks like the ball is at the ceiling. With "Ball height ring" on, the plugin paints the band the way it should look, measured from the surface your car is driving on. The game's outer circle is left as it is.
 
-To check it against the real thing, turn on "Ring compare" in Settings and load normal free play. The plugin's ring shows in pink on top of the game's white one.
+The band is painted on top of the picture, so the plugin cuts out the parts the ball or a car covers. The cut follows each car's rough shape (its hitbox), so right at the edge of a car it can be a few pixels off. The band hides while the pause menu or settings are open. It learns the floor height as you drive, so it shows up after your wheels have touched the floor. If the ball is over a different level than you, the band will be off.
 
 ## Updates
 
