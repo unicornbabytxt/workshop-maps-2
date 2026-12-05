@@ -19,13 +19,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The ball ring's shape is plain maths, so it is checked on its own first.
+  # The ball ring fix reads the game's memory, so its checks run first, against stand-ins for the game's objects.
   ring:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Ball ring checks
-        run: tests/ring/run.sh
+      - name: Ball ring fix checks
+        run: tests/gamering/run.sh
 
   build:
     needs: ring

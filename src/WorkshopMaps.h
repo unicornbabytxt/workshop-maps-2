@@ -7,6 +7,7 @@
 #include <functional>
 #include "bakkesmod/wrappers/ImageWrapper.h"
 #include "RoomClient.h"
+#include "GameRing.h"
 
 #include <atomic>
 #include <chrono>
@@ -130,8 +131,14 @@ private:
 	void FindPublicIp();
 	void TryOpenPort();
 	void SpawnBall();
-	void DrawBallRing(CanvasWrapper canvas);
-	bool GameMenuOpen();
+	void FixBallRing();
+	void RingNote(int stage, const std::string& text);
+	void StopRingFix(const std::string& why);
+	void MarkRingRunning();
+	void ClearRingRunning();
+	void LoadRingOffMaps();
+	void SaveRingOffMaps();
+	void TurnOffOldRingPlugin();
 	void RenderOpenKey();
 	void LookUpOpenKey(bool findOurs);
 	void HostTick(int generation, int waited, bool freeRoam);
@@ -177,13 +184,24 @@ private:
 	int freeRoamGen_ = 0;              // bumped to stop an older free roam loop (game thread only)
 	std::string freeRoamMap_;          // the map free roam is running on
 	bool freeplayMode_ = false;
-	bool ballRing_ = true;
+	std::atomic<bool> ringFix_{ false };      // the "Ball height ring fix" switch
+	std::atomic<bool> ringStopped_{ false };  // the fix turned itself off for this session after something went wrong
+	// Everything below belongs to the game's own thread unless it says otherwise.
+	gamering::Names ringNames_;        // the game's numbers for the names the fix needs
+	std::chrono::steady_clock::time_point ringNamesAt_{};   // last time missing names were looked up
+	void* ringSetFn_ = nullptr;        // the game function that changes a material setting, once found
+	void* ringTraceFn_ = nullptr;      // the game function that finds the floor, once found
+	bool ringTraceLooked_ = false;     // already looked for the trace function on this map
+	bool ringSkipMap_ = false;         // this map is on the "game crashed here with the fix on" list
+	bool ringRunning_ = false;         // the "fix is running here" note has been left for this map
+	bool ringCallSeen_ = false;        // BakkesMod saw the game take a ring change (it watches the same door the fix uses)
+	bool ringCallLogged_ = false;      // whether that has been written to the log yet
+	int ringStage_ = -1;               // last thing written to the log, so each change is written once
 	bool floorKnown_ = false;          // have we seen the car driving on a floor in this map yet
 	float floorZ_ = 0.f;               // height of the surface the car last drove on
-	std::string ringMap_;              // map the floor height belongs to
-	std::chrono::steady_clock::time_point menuCheckedAt_{};   // last look at the game's menus (game thread only)
-	bool menuOpen_ = false;            // a game menu was up at the last look
-	int menuBase_ = -1;                // how many menus the game counts as open while you are just driving
+	std::string ringMap_;              // map all of the above belongs to
+	std::string ringNote_;             // what the fix is doing right now, in plain words (guarded by mutex_)
+	std::set<std::string> ringOffMaps_;   // maps where the game crashed while the fix was on (guarded by mutex_)
 	int openKey_ = 0;                  // key picked in the "key that opens Workshop Maps" box (UI thread only)
 	bool openKeyFound_ = false;        // looked for a key that already opens the window
 	std::chrono::steady_clock::time_point openKeyCheckedAt_{};

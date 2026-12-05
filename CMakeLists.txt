@@ -12,7 +12,7 @@ add_library(WorkshopMaps SHARED
     src/WorkshopMaps.cpp
     src/Thumbs.cpp
     src/RoomClient.cpp
-    src/RingShape.cpp
+    src/GameRing.cpp
     src/imgui/imgui.cpp
     src/imgui/imgui_draw.cpp
     src/imgui/imgui_widgets.cpp

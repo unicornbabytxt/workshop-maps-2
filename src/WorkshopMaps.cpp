@@ -1,6 +1,5 @@
 #include "WorkshopMaps.h"
 #include "Thumbs.h"
-#include "RingShape.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -31,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.12.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.13.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -523,9 +522,13 @@ void WorkshopMaps::onLoad()
 
 	cvarManager->registerCvar("wm_freeplay", "0", "Load workshop maps in free play mode");
 	freeplayMode_ = cvarManager->getCvar("wm_freeplay").getBoolValue();
-	cvarManager->registerCvar("wm_ballring", "1", "Draw a height ring under the ball on maps with raised floors");
-	ballRing_ = cvarManager->getCvar("wm_ballring").getBoolValue();
-	gameWrapper->RegisterDrawable([this](CanvasWrapper canvas) { DrawBallRing(canvas); });
+	// The ball height ring fix. Off until someone turns it on, because it reaches into the game directly.
+	cvarManager->registerCvar("wm_ringfix", "0", "Make the game's own ring under the ball show the right height on raised floors");
+	ringFix_ = cvarManager->getCvar("wm_ringfix").getBoolValue();
+	gameWrapper->HookEvent("Function Engine.GameViewportClient.Tick", [this](std::string) { FixBallRing(); });
+	// Only for the log: lets a mismatch after a game update be told apart from a fix that is working.
+	gameWrapper->HookEvent("Function Engine.MaterialInstanceConstant.SetScalarParameterValue", [this](std::string) { ringCallSeen_ = true; });
+	if (ringFix_) gameWrapper->SetTimeout([this](GameWrapper*) { TurnOffOldRingPlugin(); }, 5.f);
 
 	// The first time the plugin runs, make F3 open the window, but only if F3 isn't doing anything yet.
 	// Anyone whose F3 is taken can switch it over with one button in F2 > Plugins > Workshop Maps 2.0.
@@ -555,6 +558,7 @@ void WorkshopMaps::onLoad()
 	EnsureAutoload();
 	LoadState();
 	CheckLastCrash();
+	LoadRingOffMaps();
 	RefreshMaps();
 	CheckTextures();
 }
@@ -1688,6 +1692,7 @@ void WorkshopMaps::onUnload()
 	// for the rest to finish, so nothing is left running inside the plugin once it's gone. Lookups and
 	// searches end in a second or two. A big download can outlast the wait, and that's the one case left.
 	gClosing = true;
+	ClearRingRunning();   // a normal exit, so the fix isn't blamed for it
 	room_.Stop();
 	beaconOn_ = false;
 	for (int i = 0; i < 120 && (gJobs > 0 || beaconThread_); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1988,55 +1993,149 @@ void WorkshopMaps::CheckLastCrash()
 	crashLog_ = newest.filename().string();
 }
 
-// True while one of the game's own menus is up (pause menu, settings), so things painted on the picture can
-// get out of its way.
-bool WorkshopMaps::GameMenuOpen()
-{
-	if (gameWrapper->IsPaused()) return true;   // free play stops the game while its menu is open
+// ---- Ball height ring fix ----
+//
+// On maps where you play on a raised floor, the band inside the game's ring under the ball always looks
+// like the ball is at the ceiling. This makes the game draw its own ring correctly, by telling the ring how
+// high the ball really is above the floor under it. Because it's the game's real ring, it sits on the floor
+// and goes under cars like it should. The memory work is in GameRing.cpp.
+//
+// It runs offline, when hosting, and in a LAN game you joined. Never in a real online match.
+// Idea credit: True Ball Height Indicator by CinderBlock.
 
-	// A hosted game keeps running behind the menu, so ask the game how many menus it has open. The number it
-	// reports while you are just driving is the lowest it ever is on this map. Anything above that is a menu.
-	const auto now = std::chrono::steady_clock::now();
-	if (now - menuCheckedAt_ < std::chrono::milliseconds(100)) return menuOpen_;
-	menuCheckedAt_ = now;
-	menuOpen_ = false;
-	MenuStackWrapper menus = gameWrapper->GetMenuStack();
-	if (menus.IsNull()) return false;
-	const int open = (int)menus.GetMenuStack().size();
-	if (menuBase_ < 0 || open < menuBase_) menuBase_ = open;
-	menuOpen_ = open > menuBase_;
-	return menuOpen_;
+// The maps where the game crashed while the fix was on are kept in one small text file, one map per line.
+// While the fix is running on a map it also leaves a one-line note. A normal exit removes the note. If the
+// note is still there at the next start and the last session crashed, that map goes on the list.
+void WorkshopMaps::LoadRingOffMaps()
+{
+	const fs::path folder = gameWrapper->GetDataFolder() / "workshopmaps";
+	std::set<std::string> off;
+	{
+		std::ifstream in(folder / "ringfix_off.txt");
+		std::string line;
+		while (std::getline(in, line))
+			if (!Trim(line).empty()) off.insert(Lower(Trim(line)));
+	}
+	std::string running;
+	{
+		std::ifstream in(folder / "ringfix_running.txt");
+		std::getline(in, running);
+		running = Lower(Trim(running));
+	}
+	std::error_code ec;
+	fs::remove(folder / "ringfix_running.txt", ec);
+	const bool blamed = !running.empty() && !crashLog_.empty() && off.insert(running).second;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		ringOffMaps_ = off;
+	}
+	if (blamed)
+	{
+		SaveRingOffMaps();
+		SetStatus("The game crashed last time while the ball height ring fix was on, so the fix is now off for that map (" + running + ").", true);
+	}
 }
 
-// Ball height ring for maps with raised floors.
-//
-// The game draws its own ring on the floor under the ball: a thin outer circle, and inside it a thick band
-// that shrinks as the ball goes up. The game measures the ball's height from ground level, so on a map where
-// you play on a raised platform the outer circle is fine but the band always looks like the ball is at the
-// ceiling. This paints the band the way it should look, measured from the surface the car last drove on. The
-// game's outer circle is left alone.
-//
-// It only uses the normal plugin toolkit, with no reading of game memory, so it can't take the game down.
-// The trade-offs: the band is painted on top of the picture, so what covers it (the ball, cars) is cut out by
-// hand and the cut follows the car's rough shape, not its exact outline. And if the ball is over a different
-// level than the one you drove on, the band is off. The shape itself is worked out in RingShape.cpp.
-// Idea credit: True Ball Height Indicator by CinderBlock.
-void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
+void WorkshopMaps::SaveRingOffMaps()
 {
-	if (!ballRing_) return;
-	ServerWrapper server = gameWrapper->GetGameEventAsServer(); // only exists offline or when hosting
-	if (server.IsNull()) return;
+	std::set<std::string> off;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		off = ringOffMaps_;
+	}
+	const fs::path folder = gameWrapper->GetDataFolder() / "workshopmaps";
+	std::error_code ec;
+	fs::create_directories(folder, ec);
+	std::ofstream out(folder / "ringfix_off.txt", std::ios::trunc);
+	for (const std::string& map : off) out << map << "\n";
+}
 
-	// A new map means the old floor height no longer applies.
-	const std::string map = gameWrapper->GetCurrentMap();
+void WorkshopMaps::MarkRingRunning()
+{
+	if (ringRunning_) return;
+	ringRunning_ = true;
+	const fs::path folder = gameWrapper->GetDataFolder() / "workshopmaps";
+	std::error_code ec;
+	fs::create_directories(folder, ec);
+	std::ofstream out(folder / "ringfix_running.txt", std::ios::trunc);
+	out << ringMap_ << "\n";
+}
+
+void WorkshopMaps::ClearRingRunning()
+{
+	if (!ringRunning_) return;
+	ringRunning_ = false;
+	std::error_code ec;
+	fs::remove(gameWrapper->GetDataFolder() / "workshopmaps" / "ringfix_running.txt", ec);
+}
+
+// Says what the fix is doing, on the Settings line and once in the F6 console each time it changes.
+void WorkshopMaps::RingNote(int stage, const std::string& text)
+{
+	if (stage == ringStage_) return;
+	ringStage_ = stage;
+	cvarManager->log("Ball ring fix: " + text);
+	std::lock_guard<std::mutex> lock(mutex_);
+	ringNote_ = text;
+}
+
+// Something didn't look right, so the fix stops for the rest of the session and doesn't touch the game again.
+void WorkshopMaps::StopRingFix(const std::string& why)
+{
+	ringStopped_ = true;
+	ClearRingRunning();
+	RingNote(99, "Turned itself off: " + why + ". It stays off until you switch it back on or restart the game.");
+	SetStatus("The ball height ring fix turned itself off: " + why + ".", true);
+}
+
+// The old True Ball Height Indicator plugin does the same job. Two plugins changing the same ring is asking
+// for trouble, so switch the old one's fix off (its own on/off setting, the plugin itself stays installed).
+void WorkshopMaps::TurnOffOldRingPlugin()
+{
+	CVarWrapper old = cvarManager->getCvar("BallHeight_Enabled");
+	if (old.IsNull() || !old.getBoolValue()) return;
+	old.setValue(0);
+	cvarManager->executeCommand("writeconfig", false);
+	SetStatus("Switched off the old True Ball Height Indicator's fix, since the built-in one does the same job.");
+}
+
+void WorkshopMaps::FixBallRing()
+{
+	if (!ringFix_ || ringStopped_) return;
+
+	// A new map: forget what was learned on the last one.
+	const std::string map = Lower(gameWrapper->GetCurrentMap());
 	if (map != ringMap_)
 	{
+		ClearRingRunning();   // left the last map in one piece
 		ringMap_ = map;
 		floorKnown_ = false;
-		menuBase_ = -1;
+		ringTraceLooked_ = false;
+		ringStage_ = -1;
+		std::lock_guard<std::mutex> lock(mutex_);
+		ringSkipMap_ = ringOffMaps_.count(map) > 0;
+		ringNote_.clear();
+	}
+	if (ringSkipMap_)
+	{
+		RingNote(1, "Off on this map, because the game crashed here last time with the fix on.");
+		return;
 	}
 
-	// Learn the floor height whenever the car is sitting flat on a surface (not a wall or a ramp).
+	// Offline or hosting, or a LAN game you joined. Anywhere else, leave the game alone.
+	ServerWrapper server = gameWrapper->GetGameEventAsServer();
+	if (server.IsNull())
+	{
+		if (!gameWrapper->IsInOnlineGame()) return;
+		server = gameWrapper->GetOnlineGame();
+		if (server.IsNull()) return;
+		GameSettingPlaylistWrapper playlist = server.GetPlaylist();
+		if (playlist.IsNull() || !playlist.IsLanMatch()) return;
+	}
+	BallWrapper ball = server.GetBall();
+	if (ball.IsNull()) return;
+
+	// Fallback for the floor height: whatever the car last drove on flat.
 	CarWrapper car = gameWrapper->GetLocalCar();
 	if (!car.IsNull() && car.IsOnGround() && !car.IsOnWall())
 	{
@@ -2047,72 +2146,140 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 			floorKnown_ = true;
 		}
 	}
-	// At normal ground level the game's own ring is already right, so stay out of the way.
-	if (!floorKnown_ || std::fabs(floorZ_) < 30.f) return;
-	// The ring would be painted over the pause menu and the settings screen, so leave it out while one is up.
-	if (GameMenuOpen()) return;
 
-	BallWrapper ball = server.GetBall();
-	if (ball.IsNull()) return;
-	const Vector ballLoc = ball.GetLocation();
-	float radius = ball.GetRadius();
-	if (radius < 10.f) radius = 92.75f;
-	const float height = (ballLoc.Z - floorZ_) * 92.75f / radius;   // ball centre above the floor, as if the ball were normal size
-	if (height < 65.f) return;                                      // the ball is under this floor
-
-	CameraWrapper camera = gameWrapper->GetCamera();
-	if (camera.IsNull()) return;
-	const Vector camLoc = camera.GetLocation();
-	const Vector forward = RotatorToVector(camera.GetRotation());
-
-	ring::Scene scene;
-	scene.camera = { camLoc.X, camLoc.Y, camLoc.Z };
-	scene.ball = { ballLoc.X, ballLoc.Y, ballLoc.Z };
-	scene.ballRadius = radius;
-	scene.floorZ = floorZ_ + 3.f;
-
-	// Every car can cover part of the ring. Each one goes in as its hitbox, turned the way the car is turned.
+	// The game's numbers for the names involved. Some only exist once a ball has been loaded, so keep asking
+	// (once a second, it's a slow lookup) until they are all there.
+	if (!ringNames_.Complete() || ringNames_.trace <= 0)
 	{
-		const float unit = 3.14159265f / 32768.f;   // the game counts a full turn as 65536
-		ArrayWrapper<CarWrapper> cars = server.GetCars();
-		for (int i = 0; i < cars.Count() && i < 16; ++i)
+		const auto now = std::chrono::steady_clock::now();
+		if (now - ringNamesAt_ > std::chrono::seconds(1))
 		{
-			CarWrapper other = cars.Get(i);
-			if (other.IsNull()) continue;
-			const Rotator r = other.GetRotation();
-			const float sp = std::sin(r.Pitch * unit), cp = std::cos(r.Pitch * unit);
-			const float sy = std::sin(r.Yaw * unit), cy = std::cos(r.Yaw * unit);
-			const float sr = std::sin(r.Roll * unit), cr = std::cos(r.Roll * unit);
-			const Vector at = other.GetLocation();
-			const Vector offset = other.GetLocalCollisionOffset(), size = other.GetLocalCollisionExtent();
-			ring::AddCar(scene, { at.X, at.Y, at.Z },
-				{ cp * cy, cp * sy, sp },
-				{ sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp },
-				{ -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp },
-				{ offset.X, offset.Y, offset.Z }, { size.X, size.Y, size.Z });
+			ringNamesAt_ = now;
+			const auto look = [this](int& number, const char* name) {
+				if (number <= 0) number = gameWrapper->GetFNameIndexByString(name);
+			};
+			look(ringNames_.groundDecal, "GroundDecal");
+			look(ringNames_.altitude, "Altitude");
+			look(ringNames_.decalComponent, "DecalComponent");
+			look(ringNames_.materialInstanceConstant, "MaterialInstanceConstant");
+			look(ringNames_.function, "Function");
+			look(ringNames_.setScalarParameterValue, "SetScalarParameterValue");
+			look(ringNames_.trace, "Trace");
 		}
 	}
+	if (!ringNames_.Complete())
+	{
+		RingNote(2, "Waiting for the game to load the ball's ring.");
+		return;
+	}
 
-	float bandInner = 0.f, bandOuter = 0.f;
-	ring::BandSize(height, bandInner, bandOuter);
+	FXActorWrapper effects = ball.GetFXActor();
+	if (effects.IsNull())
+	{
+		RingNote(3, "This ball has no effects, so there's no ring to fix.");
+		return;
+	}
 
-	canvas.SetColor((char)255, (char)255, (char)255, (char)225);
-	ring::Build(scene, bandInner, bandOuter, [&](const ring::Piece& piece) {
-		// Turn each corner into a spot on the screen. Skip the piece if any of it is behind the camera.
-		Vector2F spot[8];
-		for (int i = 0; i < piece.count; ++i)
+	const int faultsBefore = gamering::Faults();
+	void* material = nullptr;
+	gamering::Seen seen;
+	const gamering::Find find = gamering::FindRingMaterial((void*)effects.memory_address, ringNames_, material, seen);
+	if (find != gamering::Find::Ok)
+	{
+		if (10 + (int)find != ringStage_)
 		{
-			const Vector point(piece.corner[i].x, piece.corner[i].y, piece.corner[i].z);
-			const float ahead = (point.X - camLoc.X) * forward.X + (point.Y - camLoc.Y) * forward.Y + (point.Z - camLoc.Z) * forward.Z;
-			if (ahead < 50.f) return;
-			spot[i] = canvas.ProjectF(point);
+			// Write down what was there, so a mismatch after a game update can be worked out from the log.
+			std::string detail = std::string(gamering::Describe(find)) + ". Effects: " + std::to_string(seen.effects);
+			for (int i = 0; i < seen.effects && i < 8; ++i)
+				detail += (i ? ", " : " (") + gameWrapper->GetFNameByIndex(seen.names[i]);
+			if (seen.effects > 0) detail += ")";
+			if (find == gamering::Find::NoEffects)
+			{
+				detail += ". Memory:";
+				for (unsigned int offset = 0x258; offset < 0x2A8; offset += 8)
+				{
+					unsigned long long value = 0;
+					char text[40];
+					if (gamering::Peek((void*)effects.memory_address, offset, value)) snprintf(text, sizeof(text), " %x=%llx", offset, value);
+					else snprintf(text, sizeof(text), " %x=?", offset);
+					detail += text;
+				}
+			}
+			RingNote(10 + (int)find, "Can't fix the ring on this version of the game: " + detail);
 		}
-		for (int i = piece.count - 2; i >= 1; --i)
-			canvas.FillTriangle(spot[0], spot[i + 1], spot[i]);
-		// Thin outlines on the band's own edges too, so it still shows when it's far away and only a pixel wide.
-		for (int i = 0; i < piece.count; ++i)
-			if (piece.rim[i]) canvas.DrawLine(spot[i], spot[(i + 1) % piece.count]);
-	});
+		if (gamering::Faults() != faultsBefore) StopRingFix("the game's memory isn't laid out the way it expects");
+		return;
+	}
+
+	if (!ringSetFn_) ringSetFn_ = gamering::FindFunction(material, ringNames_.setScalarParameterValue, ringNames_);
+	if (!ringSetFn_)
+	{
+		RingNote(20, "Can't fix the ring on this version of the game: the function that changes it wasn't found.");
+		if (gamering::Faults() != faultsBefore) StopRingFix("the game's memory isn't laid out the way it expects");
+		return;
+	}
+	if (!ringTraceFn_ && !ringTraceLooked_ && ringNames_.trace > 0)
+	{
+		ringTraceLooked_ = true;
+		ringTraceFn_ = gamering::FindFunction((void*)ball.memory_address, ringNames_.trace, ringNames_);
+		cvarManager->log(std::string("Ball ring fix: floor finder ") + (ringTraceFn_ ? (gamering::CanTrace(ringTraceFn_) ? "ready" : "found, but not the one expected") : "not found"));
+	}
+
+	// How high is the floor under the ball?
+	const Vector at = ball.GetLocation();
+	float floorZ = 0.f;
+	bool haveFloor = false;
+	if (ringTraceFn_ && gamering::CanTrace(ringTraceFn_))
+	{
+		MarkRingRunning();
+		const gamering::Floor floor = gamering::FindFloor((void*)ball.memory_address, ringTraceFn_, at.X, at.Y, at.Z, floorZ);
+		if (floor == gamering::Floor::Failed)
+		{
+			StopRingFix("looking for the floor under the ball went wrong");
+			return;
+		}
+		if (floor == gamering::Floor::Nothing) return;   // nothing under the ball, leave the ring as the game has it
+		haveFloor = true;
+	}
+	else if (floorKnown_)
+	{
+		floorZ = floorZ_;
+		haveFloor = true;
+	}
+	if (!haveFloor)
+	{
+		RingNote(30, "Drive on the floor for a second so it can learn the floor's height.");
+		return;
+	}
+	// At normal ground level the game's own ring is already right.
+	if (std::fabs(floorZ) < 30.f)
+	{
+		RingNote(31, "The floor is at normal height here, so there's nothing to fix.");
+		return;
+	}
+	const float altitude = at.Z - floorZ;
+	if (altitude <= 0.f) return;
+
+	MarkRingRunning();
+	if (!gamering::SetAltitude(material, ringSetFn_, ringNames_, altitude))
+	{
+		StopRingFix("changing the ring went wrong");
+		return;
+	}
+	if (!ringCallLogged_)
+	{
+		ringCallLogged_ = true;
+		char text[160];
+		snprintf(text, sizeof(text), "Ball ring fix: first change sent (ball %.0f above a floor at %.0f). BakkesMod %s it go through.",
+			altitude, floorZ, ringCallSeen_ ? "saw" : "did not see");
+		cvarManager->log(text);
+	}
+	if (gamering::Faults() != faultsBefore)
+	{
+		StopRingFix("the game's memory isn't laid out the way it expects");
+		return;
+	}
+	RingNote(40, std::string("Working on this map (floor found ") + (ringTraceFn_ ? "by looking under the ball" : "from where the car drove") + ").");
 }
 
 void WorkshopMaps::SpawnBall()
@@ -3605,14 +3772,47 @@ void WorkshopMaps::RenderBody()
 	else
 		ImGui::TextDisabled("Doesn't work on every map. Best on maps that play like a normal arena.");
 
-	if (ToggleButton("Ball height ring", ballRing_))
+	const bool ringFix = ringFix_;
+	if (ToggleButton("Ball height ring fix", ringFix))
 	{
-		ballRing_ = !ballRing_;
-		cvarManager->getCvar("wm_ballring").setValue(ballRing_ ? 1 : 0);
+		ringFix_ = !ringFix;
+		ringStopped_ = false;   // switching it back on gives it another go
+		cvarManager->getCvar("wm_ringfix").setValue(ringFix ? 0 : 1);
 		cvarManager->executeCommand("writeconfig", false);
+		if (!ringFix) gameWrapper->Execute([this](GameWrapper*) { TurnOffOldRingPlugin(); });
 	}
 	ImGui::SameLine();
-	ImGui::TextDisabled("Fixes the height band inside the ball's floor ring on maps with raised floors.");
+	{
+		std::string ringNote;
+		bool ringOffHere = false;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			ringNote = ringNote_;
+			ringOffHere = !ringOffMaps_.empty();
+		}
+		if (!ringFix || ringNote.empty())
+			ImGui::TextDisabled("Makes the game's own ring under the ball show the right height on raised floors. Experimental.");
+		else
+			ImGui::TextDisabled("%s", ringNote.c_str());
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Experimental. It changes the game's own ring, so it sits on the floor and goes under cars.\n"
+				"If anything looks wrong to it, it turns itself off. If maps start crashing, turn it off here.");
+		if (ringFix && ringOffHere)
+		{
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Allow it on every map again"))
+			{
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					ringOffMaps_.clear();
+				}
+				SaveRingOffMaps();
+				gameWrapper->Execute([this](GameWrapper*) { ringMap_.clear(); });   // look at this map afresh
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("The fix is switched off on maps where the game crashed while it was on.\nThis clears that list.");
+		}
+	}
 
 	// The list takes whatever room is left, so the sections and footer below it stay on screen.
 	const float listHeight = (std::max)(180.f, ImGui::GetContentRegionAvail().y - 185.f);
