@@ -49,11 +49,17 @@ If Rocket League crashed last time, the plugin reads the game's own log and tell
 
 Hit Favorite on a map to pin it to the top of the list. Under your favorites, the maps you played most recently come first.
 
-## Ball height ring
+## Ball height ring fix
 
-The game draws a ring on the floor under the ball: a thin outer circle, and inside it a thick band that shrinks as the ball goes up. On maps where you play on a raised floor the game still measures the ball's height from ground level, so the band always looks like the ball is at the ceiling. With "Ball height ring" on, the plugin paints the band the way it should look, measured from the surface your car is driving on. The game's outer circle is left as it is.
+The game draws a ring on the floor under the ball, with a band inside it that shrinks as the ball goes up. On maps where you play on a raised floor the game still measures the ball's height from ground level, so the band always looks like the ball is at the ceiling.
 
-The band is painted on top of the picture, so the plugin cuts out the parts the ball or a car covers. The cut follows each car's rough shape (its hitbox), so right at the edge of a car it can be a few pixels off. The band hides while the pause menu or settings are open. It learns the floor height as you drive, so it shows up after your wheels have touched the floor. If the ball is over a different level than you, the band will be off.
+Turn on "Ball height ring fix" above the map list and the plugin tells the game how high the ball really is above the floor under it. The game then draws its own ring correctly, so it sits on the floor and goes under cars the way it does on a normal arena. It does the same job as the True Ball Height Indicator plugin by CinderBlock, so you don't need that one, and the plugin switches the old one's fix off when you turn this on.
+
+It's off until you turn it on, and it's marked experimental, because BakkesMod has no built-in way to do this and the plugin has to reach into the game directly:
+
+- It checks everything it touches first. If anything doesn't look the way it expects (after a game update, say), it does nothing or turns itself off, and the line next to the switch says why.
+- If the game crashes on a map while the fix is on, the fix is switched off for that map from then on. "Allow it on every map again" clears that list.
+- It runs offline, when you host, and in a LAN game you joined. It never runs in a real online match.
 
 ## Updates
 
