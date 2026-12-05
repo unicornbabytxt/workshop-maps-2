@@ -131,6 +131,9 @@ private:
 	void TryOpenPort();
 	void SpawnBall();
 	void DrawBallRing(CanvasWrapper canvas);
+	bool GameMenuOpen();
+	void RenderOpenKey();
+	void LookUpOpenKey(bool findOurs);
 	void HostTick(int generation, int waited, bool freeRoam);
 	void AnswerGameSearches();
 	void FindLocalGames();
@@ -169,7 +172,6 @@ private:
 	int hostMode_ = 0;
 	std::string hostFilter_;           // search box over the host map picker
 	int hostPlayers_ = 8;
-	bool ringCompare_ = false;         // draw our ring in pink on normal arenas too, to line it up against the game's
 	bool hostFreeRoam_ = false;        // host with no clock and unlimited boost
 	bool hostOnlineFreeplay_ = false;  // free roam, but started with the settings the game's own Online Free Play uses
 	int freeRoamGen_ = 0;              // bumped to stop an older free roam loop (game thread only)
@@ -179,6 +181,14 @@ private:
 	bool floorKnown_ = false;          // have we seen the car driving on a floor in this map yet
 	float floorZ_ = 0.f;               // height of the surface the car last drove on
 	std::string ringMap_;              // map the floor height belongs to
+	std::chrono::steady_clock::time_point menuCheckedAt_{};   // last look at the game's menus (game thread only)
+	bool menuOpen_ = false;            // a game menu was up at the last look
+	int menuBase_ = -1;                // how many menus the game counts as open while you are just driving
+	int openKey_ = 0;                  // key picked in the "key that opens Workshop Maps" box (UI thread only)
+	bool openKeyFound_ = false;        // looked for a key that already opens the window
+	std::chrono::steady_clock::time_point openKeyCheckedAt_{};
+	std::string openKeyNow_;           // what the picked key does right now (guarded by mutex_)
+	int openKeyOurs_ = -1;             // key that already opens the window, once found (guarded by mutex_)
 	std::string browseFilter_;
 	int browseSort_ = 0;                              // 0 most downloaded, 1 newest, 2 name
 	std::string browseTag_;                           // empty = every type

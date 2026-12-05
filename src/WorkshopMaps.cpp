@@ -1,5 +1,6 @@
 #include "WorkshopMaps.h"
 #include "Thumbs.h"
+#include "RingShape.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -30,7 +31,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.11.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.12.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -152,6 +153,10 @@ namespace
 	}
 
 	// Status text that wraps instead of running off the side of the window.
+	// Keys offered for opening the window. F2 and F6 are left out because BakkesMod uses them itself.
+	const char* const kOpenKeys[] = { "F3", "F4", "F5", "F7", "F8", "F9", "F10", "F11", "F12", "Home", "End", "Insert", "PageUp", "PageDown" };
+	const int kOpenKeyCount = (int)(sizeof(kOpenKeys) / sizeof(kOpenKeys[0]));
+
 	void StatusLine(const std::string& text, bool isError)
 	{
 		if (text.empty()) return;
@@ -521,6 +526,18 @@ void WorkshopMaps::onLoad()
 	cvarManager->registerCvar("wm_ballring", "1", "Draw a height ring under the ball on maps with raised floors");
 	ballRing_ = cvarManager->getCvar("wm_ballring").getBoolValue();
 	gameWrapper->RegisterDrawable([this](CanvasWrapper canvas) { DrawBallRing(canvas); });
+
+	// The first time the plugin runs, make F3 open the window, but only if F3 isn't doing anything yet.
+	// Anyone whose F3 is taken can switch it over with one button in F2 > Plugins > Workshop Maps 2.0.
+	cvarManager->registerCvar("wm_openkey_offered", "0", "Set once the plugin has tried to put its window on F3");
+	gameWrapper->SetTimeout([this](GameWrapper*) {
+		CVarWrapper offered = cvarManager->getCvar("wm_openkey_offered");
+		if (offered.IsNull() || offered.getBoolValue()) return;
+		offered.setValue(1);
+		if (Trim(cvarManager->getBindStringForKey("F3")).empty())
+			cvarManager->setBind("F3", "togglemenu " + GetMenuName());
+		cvarManager->executeCommand("writeconfig", false);
+	}, 3.f);
 
 	// Clean up the leftover file from the last self-update, then see if a newer build exists.
 	std::error_code ec;
@@ -1971,12 +1988,38 @@ void WorkshopMaps::CheckLastCrash()
 	crashLog_ = newest.filename().string();
 }
 
+// True while one of the game's own menus is up (pause menu, settings), so things painted on the picture can
+// get out of its way.
+bool WorkshopMaps::GameMenuOpen()
+{
+	if (gameWrapper->IsPaused()) return true;   // free play stops the game while its menu is open
+
+	// A hosted game keeps running behind the menu, so ask the game how many menus it has open. The number it
+	// reports while you are just driving is the lowest it ever is on this map. Anything above that is a menu.
+	const auto now = std::chrono::steady_clock::now();
+	if (now - menuCheckedAt_ < std::chrono::milliseconds(100)) return menuOpen_;
+	menuCheckedAt_ = now;
+	menuOpen_ = false;
+	MenuStackWrapper menus = gameWrapper->GetMenuStack();
+	if (menus.IsNull()) return false;
+	const int open = (int)menus.GetMenuStack().size();
+	if (menuBase_ < 0 || open < menuBase_) menuBase_ = open;
+	menuOpen_ = open > menuBase_;
+	return menuOpen_;
+}
+
 // Ball height ring for maps with raised floors.
 //
-// The game's own ring under the ball assumes the floor is at ground level, so on maps where you play on a
-// raised platform it sits in the wrong place. This draws a ring at the height of the surface the car last
-// drove on. It only uses the normal plugin toolkit, with no reading of game memory, so it can't take the
-// game down. The trade-off: if the ball is over a different level than the one you drove on, the ring is off.
+// The game draws its own ring on the floor under the ball: a thin outer circle, and inside it a thick band
+// that shrinks as the ball goes up. The game measures the ball's height from ground level, so on a map where
+// you play on a raised platform the outer circle is fine but the band always looks like the ball is at the
+// ceiling. This paints the band the way it should look, measured from the surface the car last drove on. The
+// game's outer circle is left alone.
+//
+// It only uses the normal plugin toolkit, with no reading of game memory, so it can't take the game down.
+// The trade-offs: the band is painted on top of the picture, so what covers it (the ball, cars) is cut out by
+// hand and the cut follows the car's rough shape, not its exact outline. And if the ball is over a different
+// level than the one you drove on, the band is off. The shape itself is worked out in RingShape.cpp.
 // Idea credit: True Ball Height Indicator by CinderBlock.
 void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 {
@@ -1990,6 +2033,7 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 	{
 		ringMap_ = map;
 		floorKnown_ = false;
+		menuBase_ = -1;
 	}
 
 	// Learn the floor height whenever the car is sitting flat on a surface (not a wall or a ramp).
@@ -2003,10 +2047,10 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 			floorKnown_ = true;
 		}
 	}
-	// At normal ground level the game's own ring is already right, so stay out of the way
-	// (unless the compare switch in Settings is on).
-	const bool compare = ringCompare_;
-	if (!floorKnown_ || (!compare && std::fabs(floorZ_) < 30.f)) return;
+	// At normal ground level the game's own ring is already right, so stay out of the way.
+	if (!floorKnown_ || std::fabs(floorZ_) < 30.f) return;
+	// The ring would be painted over the pause menu and the settings screen, so leave it out while one is up.
+	if (GameMenuOpen()) return;
 
 	BallWrapper ball = server.GetBall();
 	if (ball.IsNull()) return;
@@ -2021,41 +2065,13 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 	const Vector camLoc = camera.GetLocation();
 	const Vector forward = RotatorToVector(camera.GetRotation());
 
-	// Sizes copied from the game's own ring, measured from screenshots at eight ball heights on a normal arena.
-	// The outer ring is the size of the ball and never changes. The inner ring is a thick band cut into four
-	// pieces. "inner" and "outer" are the band's two edges as a fraction of the outer ring.
-	struct RingSize { float height, inner, outer; };
-	static const RingSize sizes[] = {
-		{   93.f, 0.847f, 0.903f }, {  200.f, 0.783f, 0.866f }, {  350.f, 0.686f, 0.798f }, { 500.f, 0.578f, 0.718f },
-		{  750.f, 0.349f, 0.553f }, { 1000.f, 0.000f, 0.250f }, { 1500.f, 0.000f, 0.190f } };
-	const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
-	float bandInner = sizes[count - 1].inner, bandOuter = sizes[count - 1].outer;
-	if (height <= sizes[0].height) { bandInner = sizes[0].inner; bandOuter = sizes[0].outer; }
-	else
-		for (int i = 1; i < count; ++i)
-			if (height <= sizes[i].height)
-			{
-				const float t = (height - sizes[i - 1].height) / (sizes[i].height - sizes[i - 1].height);
-				bandInner = sizes[i - 1].inner + t * (sizes[i].inner - sizes[i - 1].inner);
-				bandOuter = sizes[i - 1].outer + t * (sizes[i].outer - sizes[i - 1].outer);
-				break;
-			}
+	ring::Scene scene;
+	scene.camera = { camLoc.X, camLoc.Y, camLoc.Z };
+	scene.ball = { ballLoc.X, ballLoc.Y, ballLoc.Z };
+	scene.ballRadius = radius;
+	scene.floorZ = floorZ_ + 3.f;
 
-	// Turns a spot on the floor (in ring sizes from the middle) into a spot on the screen. False if it's behind the camera.
-	const float floorZ = floorZ_ + 3.f;
-	const auto toScreen = [&](float x, float y, Vector2F& out) -> bool {
-		const Vector point(ballLoc.X + x * radius, ballLoc.Y + y * radius, floorZ);
-		const float ahead = (point.X - camLoc.X) * forward.X + (point.Y - camLoc.Y) * forward.Y + (point.Z - camLoc.Z) * forward.Z;
-		if (ahead < 50.f) return false;
-		out = canvas.ProjectF(point);
-		return true;
-	};
-
-	// The ring is painted on top of the picture, so left alone it would show straight through the ball and the
-	// cars. The real ring is on the floor and they cover it. So work out which bits are hidden behind the ball or
-	// a car from where the camera is, and leave those bits out.
-	struct CarBox { Vector center, ahead, right, up; };
-	std::vector<CarBox> carBoxes;
+	// Every car can cover part of the ring. Each one goes in as its hitbox, turned the way the car is turned.
 	{
 		const float unit = 3.14159265f / 32768.f;   // the game counts a full turn as 65536
 		ArrayWrapper<CarWrapper> cars = server.GetCars();
@@ -2067,111 +2083,36 @@ void WorkshopMaps::DrawBallRing(CanvasWrapper canvas)
 			const float sp = std::sin(r.Pitch * unit), cp = std::cos(r.Pitch * unit);
 			const float sy = std::sin(r.Yaw * unit), cy = std::cos(r.Yaw * unit);
 			const float sr = std::sin(r.Roll * unit), cr = std::cos(r.Roll * unit);
-			CarBox box;
-			box.center = other.GetLocation();
-			box.ahead = Vector(cp * cy, cp * sy, sp);
-			box.right = Vector(sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp);
-			box.up = Vector(-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp);
-			carBoxes.push_back(box);
+			const Vector at = other.GetLocation();
+			const Vector offset = other.GetLocalCollisionOffset(), size = other.GetLocalCollisionExtent();
+			ring::AddCar(scene, { at.X, at.Y, at.Z },
+				{ cp * cy, cp * sy, sp },
+				{ sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp },
+				{ -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp },
+				{ offset.X, offset.Y, offset.Z }, { size.X, size.Y, size.Z });
 		}
 	}
-	// Rough size of a car body around its middle: a bit longer in front than behind, and taller above than below.
-	const float boxMin[3] = { -58.f, -40.f, -18.f }, boxMax[3] = { 68.f, 40.f, 24.f };
-	const float ballBlock = radius * 0.97f;
-	const auto dot = [](const Vector& a, const Vector& b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; };
-	const auto hidden = [&](const Vector& point) -> bool {
-		const Vector sight(point.X - camLoc.X, point.Y - camLoc.Y, point.Z - camLoc.Z);   // camera to the spot on the floor
-		const float length2 = dot(sight, sight);
-		if (length2 < 1.f) return false;
 
-		// The ball: how close does the line of sight pass to its middle?
-		const Vector toBall(ballLoc.X - camLoc.X, ballLoc.Y - camLoc.Y, ballLoc.Z - camLoc.Z);
-		const float along = std::clamp(dot(toBall, sight) / length2, 0.f, 1.f);
-		const Vector miss(toBall.X - sight.X * along, toBall.Y - sight.Y * along, toBall.Z - sight.Z * along);
-		if (dot(miss, miss) < ballBlock * ballBlock) return true;
+	float bandInner = 0.f, bandOuter = 0.f;
+	ring::BandSize(height, bandInner, bandOuter);
 
-		// Each car: does the line of sight cut through its box?
-		for (const CarBox& box : carBoxes)
+	canvas.SetColor((char)255, (char)255, (char)255, (char)225);
+	ring::Build(scene, bandInner, bandOuter, [&](const ring::Piece& piece) {
+		// Turn each corner into a spot on the screen. Skip the piece if any of it is behind the camera.
+		Vector2F spot[8];
+		for (int i = 0; i < piece.count; ++i)
 		{
-			const Vector fromCam(camLoc.X - box.center.X, camLoc.Y - box.center.Y, camLoc.Z - box.center.Z);
-			const float start[3] = { dot(fromCam, box.ahead), dot(fromCam, box.right), dot(fromCam, box.up) };
-			const float step[3] = { dot(sight, box.ahead), dot(sight, box.right), dot(sight, box.up) };
-			float enter = 0.f, leave = 1.f;
-			bool cuts = true;
-			for (int axis = 0; axis < 3 && cuts; ++axis)
-			{
-				if (std::fabs(step[axis]) < 0.0001f)
-				{
-					if (start[axis] < boxMin[axis] || start[axis] > boxMax[axis]) cuts = false;
-					continue;
-				}
-				float t0 = (boxMin[axis] - start[axis]) / step[axis], t1 = (boxMax[axis] - start[axis]) / step[axis];
-				if (t0 > t1) std::swap(t0, t1);
-				enter = (std::max)(enter, t0);
-				leave = (std::min)(leave, t1);
-				if (enter > leave) cuts = false;
-			}
-			if (cuts) return true;
+			const Vector point(piece.corner[i].x, piece.corner[i].y, piece.corner[i].z);
+			const float ahead = (point.X - camLoc.X) * forward.X + (point.Y - camLoc.Y) * forward.Y + (point.Z - camLoc.Z) * forward.Z;
+			if (ahead < 50.f) return;
+			spot[i] = canvas.ProjectF(point);
 		}
-		return false;
-	};
-
-	// Fills the piece of floor between two edges, each given as a start and end point.
-	const auto fillStrip = [&](float ax0, float ay0, float ax1, float ay1, float bx0, float by0, float bx1, float by1) {
-		const float midX = (ax0 + ax1 + bx0 + bx1) * 0.25f, midY = (ay0 + ay1 + by0 + by1) * 0.25f;
-		if (hidden(Vector(ballLoc.X + midX * radius, ballLoc.Y + midY * radius, floorZ))) return;
-		Vector2F a0{ 0.f, 0.f }, a1{ 0.f, 0.f }, b0{ 0.f, 0.f }, b1{ 0.f, 0.f };
-		if (!toScreen(ax0, ay0, a0) || !toScreen(ax1, ay1, a1) || !toScreen(bx0, by0, b0) || !toScreen(bx1, by1, b1)) return;
-		canvas.FillTriangle(a0, b0, b1);
-		canvas.FillTriangle(a0, b1, a1);
-		// Thin outlines too, so the shape still shows when it's far away and only a pixel wide.
-		canvas.DrawLine(a0, a1);
-		canvas.DrawLine(b0, b1);
-	};
-
-	if (compare) canvas.SetColor((char)255, (char)60, (char)200, (char)200);   // pink, so it stands out against the game's white ring
-	else canvas.SetColor((char)255, (char)255, (char)255, (char)225);
-	const float degrees = 3.14159265f / 180.f;
-
-	// Outer ring: thin and always the same size.
-	const int outerSegments = 96;   // small pieces, so the edge where the ball or a car covers it looks clean
-	for (int i = 0; i < outerSegments; ++i)
-	{
-		const float a0 = 360.f * (float)i / outerSegments * degrees, a1 = 360.f * (float)(i + 1) / outerSegments * degrees;
-		fillStrip(std::cos(a0) * 0.986f, std::sin(a0) * 0.986f, std::cos(a1) * 0.986f, std::sin(a1) * 0.986f,
-		          std::cos(a0) * 1.014f, std::sin(a0) * 1.014f, std::cos(a1) * 1.014f, std::sin(a1) * 1.014f);
-	}
-
-	// Inner band: four pieces with a straight slit between them, like a plus sign cut through the middle.
-	// High up the band closes into a small disc, and the slits make it look like a cross.
-	const float slit = 0.05f;    // half the width of a slit
-	if (bandOuter <= slit * 1.6f) return;
-	const float outerTrim = std::asin(slit / bandOuter) / degrees;
-	const bool hollow = bandInner > slit * 1.6f;
-	const float innerTrim = hollow ? std::asin(slit / bandInner) / degrees : 0.f;
-	const int pieceSegments = 20;
-	for (int piece = 0; piece < 4; ++piece)
-	{
-		const float base = 90.f * (float)piece;
-		// When the band has closed into a disc, every inner point is the corner where two slits meet.
-		const float cornerAngle = (base + 45.f) * degrees;
-		const float cornerX = std::cos(cornerAngle) * slit * 1.4142f, cornerY = std::sin(cornerAngle) * slit * 1.4142f;
-		for (int i = 0; i < pieceSegments; ++i)
-		{
-			const float t0 = (float)i / pieceSegments, t1 = (float)(i + 1) / pieceSegments;
-			const float o0 = (base + outerTrim + t0 * (90.f - 2.f * outerTrim)) * degrees;
-			const float o1 = (base + outerTrim + t1 * (90.f - 2.f * outerTrim)) * degrees;
-			float ix0 = cornerX, iy0 = cornerY, ix1 = cornerX, iy1 = cornerY;
-			if (hollow)
-			{
-				const float i0 = (base + innerTrim + t0 * (90.f - 2.f * innerTrim)) * degrees;
-				const float i1 = (base + innerTrim + t1 * (90.f - 2.f * innerTrim)) * degrees;
-				ix0 = std::cos(i0) * bandInner; iy0 = std::sin(i0) * bandInner;
-				ix1 = std::cos(i1) * bandInner; iy1 = std::sin(i1) * bandInner;
-			}
-			fillStrip(ix0, iy0, ix1, iy1, std::cos(o0) * bandOuter, std::sin(o0) * bandOuter, std::cos(o1) * bandOuter, std::sin(o1) * bandOuter);
-		}
-	}
+		for (int i = piece.count - 2; i >= 1; --i)
+			canvas.FillTriangle(spot[0], spot[i + 1], spot[i]);
+		// Thin outlines on the band's own edges too, so it still shows when it's far away and only a pixel wide.
+		for (int i = 0; i < piece.count; ++i)
+			if (piece.rim[i]) canvas.DrawLine(spot[i], spot[(i + 1) % piece.count]);
+	});
 }
 
 void WorkshopMaps::SpawnBall()
@@ -3279,7 +3220,91 @@ void WorkshopMaps::RenderSettings()
 	{
 		gameWrapper->Execute([this](GameWrapper*) { cvarManager->executeCommand("togglemenu " + GetMenuName()); });
 	}
-	ImGui::TextUnformatted("Tip: in F2 > Bindings, bind a key to:  togglemenu workshopmaps2");
+	ImGui::Spacing();
+	RenderOpenKey();
+}
+
+// Asks BakkesMod, on the game's own thread, what the picked key does right now. With findOurs it first looks
+// for a key that already opens the window, so the box starts on the key you actually use.
+void WorkshopMaps::LookUpOpenKey(bool findOurs)
+{
+	const int picked = openKey_;
+	gameWrapper->Execute([this, picked, findOurs](GameWrapper*) {
+		const std::string command = "togglemenu " + GetMenuName();
+		int ours = -1;
+		if (findOurs)
+			for (int i = 0; i < kOpenKeyCount && ours < 0; ++i)
+				if (Lower(Trim(cvarManager->getBindStringForKey(kOpenKeys[i]))) == command) ours = i;
+		const std::string now = Trim(cvarManager->getBindStringForKey(kOpenKeys[ours >= 0 ? ours : picked]));
+		std::lock_guard<std::mutex> lock(mutex_);
+		openKeyNow_ = now;
+		if (ours >= 0) openKeyOurs_ = ours;
+	});
+}
+
+// "Key that opens Workshop Maps", with a box to pick the key and a button to set it.
+void WorkshopMaps::RenderOpenKey()
+{
+	const std::string command = "togglemenu " + GetMenuName();
+	const auto now = std::chrono::steady_clock::now();
+	if (!openKeyFound_ || now - openKeyCheckedAt_ > std::chrono::seconds(1))
+	{
+		LookUpOpenKey(!openKeyFound_);
+		openKeyFound_ = true;
+		openKeyCheckedAt_ = now;
+	}
+	std::string doesNow;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (openKeyOurs_ >= 0) { openKey_ = openKeyOurs_; openKeyOurs_ = -1; }
+		doesNow = openKeyNow_;
+	}
+
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted("Key that opens Workshop Maps:");
+	ImGui::SameLine();
+	ImGui::SetNextItemWidth(110.f);
+	if (ImGui::BeginCombo("##wm_openkey", kOpenKeys[openKey_]))
+	{
+		for (int i = 0; i < kOpenKeyCount; ++i)
+			if (ImGui::Selectable(kOpenKeys[i], i == openKey_) && i != openKey_)
+			{
+				openKey_ = i;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					openKeyNow_.clear();
+				}
+				LookUpOpenKey(false);
+				openKeyCheckedAt_ = now;
+			}
+		ImGui::EndCombo();
+	}
+	ImGui::SameLine();
+	const std::string key = kOpenKeys[openKey_];
+	if (ImGui::Button("Set key"))
+	{
+		gameWrapper->Execute([this, key, command](GameWrapper*) {
+			// Only one key should open the window, so take it off any other key from the list first.
+			for (int i = 0; i < kOpenKeyCount; ++i)
+				if (key != kOpenKeys[i] && Lower(Trim(cvarManager->getBindStringForKey(kOpenKeys[i]))) == command)
+					cvarManager->removeBind(kOpenKeys[i]);
+			cvarManager->setBind(key, command);
+			cvarManager->executeCommand("writeconfig", false);
+			std::lock_guard<std::mutex> lock(mutex_);
+			openKeyNow_ = command;
+		});
+	}
+
+	if (Lower(doesNow) == command)
+		ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.f), "%s opens Workshop Maps.", key.c_str());
+	else if (doesNow.empty())
+		ImGui::TextDisabled("%s isn't set to anything. Hit Set key and it opens Workshop Maps.", key.c_str());
+	else
+	{
+		const bool oldLoader = Lower(doesNow).find("workshopmaploader") != std::string::npos;
+		ImGui::TextWrapped("%s is used by %s right now. Hit Set key to make it open Workshop Maps 2.0 instead.",
+			key.c_str(), oldLoader ? "the old Workshop Map Loader" : ("something else (" + doesNow + ")").c_str());
+	}
 }
 
 void WorkshopMaps::Render()
@@ -3587,7 +3612,7 @@ void WorkshopMaps::RenderBody()
 		cvarManager->executeCommand("writeconfig", false);
 	}
 	ImGui::SameLine();
-	ImGui::TextDisabled("Puts the ball's floor ring back on maps with raised floors.");
+	ImGui::TextDisabled("Fixes the height band inside the ball's floor ring on maps with raised floors.");
 
 	// The list takes whatever room is left, so the sections and footer below it stay on screen.
 	const float listHeight = (std::max)(180.f, ImGui::GetContentRegionAvail().y - 185.f);
@@ -3766,9 +3791,7 @@ void WorkshopMaps::RenderBody()
 			RefreshMaps();
 		}
 		ImGui::Spacing();
-		if (ToggleButton("Ring compare", ringCompare_)) ringCompare_ = !ringCompare_;
-		ImGui::SameLine();
-		ImGui::TextDisabled("Draws our ball ring in pink on normal arenas, to check it against the game's.");
+		RenderOpenKey();
 	}
 
 		ImGui::EndTabItem();
