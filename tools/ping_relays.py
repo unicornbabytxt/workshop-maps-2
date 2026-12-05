@@ -3,6 +3,8 @@
 
 Exits with an error if any server stays quiet, which is how the scheduled check on GitHub raises the alarm.
 Run it by hand from the repo root: python3 tools/ping_relays.py
+
+The "relay build" in each answer says which version of the relay program that server is running.
 """
 import socket
 import sys
