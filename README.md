@@ -49,6 +49,12 @@ If Rocket League crashed last time, the plugin reads the game's own log and tell
 
 Hit Favorite on a map to pin it to the top of the list. Under your favorites, the maps you played most recently come first.
 
+## Boost for each map
+
+Some maps only work with normal boost. Eversax Olympics is one: the boost pads have to matter. Others are better with unlimited. The game has one boost setting for all of free play (Settings > Training), so you'd have to change it by hand every time you switch maps.
+
+Each map in the list has a small "Boost" button on its second line. Click it to step through "your setting", "normal" and "unlimited". When you hit Play, the plugin keeps the car's boost that way for as long as that map is up, then lets go when you load something else. The game's own setting isn't changed. It only does this when you play by yourself.
+
 ## Ball height ring fix
 
 The game draws a ring on the floor under the ball, with a band inside it that shrinks as the ball goes up. On maps where you play on a raised floor the game still measures the ball's height from ground level, so the band always looks like the ball is at the ceiling.

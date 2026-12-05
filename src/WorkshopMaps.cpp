@@ -30,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.13.0", PLUGINTYPE_FREEPLAY)
+BAKKESMOD_PLUGIN(WorkshopMaps, "Workshop Maps 2.0", "1.14.0", PLUGINTYPE_FREEPLAY)
 
 namespace
 {
@@ -151,11 +151,11 @@ namespace
 		return pressed;
 	}
 
-	// Status text that wraps instead of running off the side of the window.
 	// Keys offered for opening the window. F2 and F6 are left out because BakkesMod uses them itself.
 	const char* const kOpenKeys[] = { "F3", "F4", "F5", "F7", "F8", "F9", "F10", "F11", "F12", "Home", "End", "Insert", "PageUp", "PageDown" };
 	const int kOpenKeyCount = (int)(sizeof(kOpenKeys) / sizeof(kOpenKeys[0]));
 
+	// Status text that wraps instead of running off the side of the window.
 	void StatusLine(const std::string& text, bool isError)
 	{
 		if (text.empty()) return;
@@ -525,7 +525,7 @@ void WorkshopMaps::onLoad()
 	// The ball height ring fix. Off until someone turns it on, because it reaches into the game directly.
 	cvarManager->registerCvar("wm_ringfix", "0", "Make the game's own ring under the ball show the right height on raised floors");
 	ringFix_ = cvarManager->getCvar("wm_ringfix").getBoolValue();
-	gameWrapper->HookEvent("Function Engine.GameViewportClient.Tick", [this](std::string) { FixBallRing(); });
+	gameWrapper->HookEvent("Function Engine.GameViewportClient.Tick", [this](std::string) { OnGameTick(); });
 	// Only for the log: lets a mismatch after a game update be told apart from a fix that is working.
 	gameWrapper->HookEvent("Function Engine.MaterialInstanceConstant.SetScalarParameterValue", [this](std::string) { ringCallSeen_ = true; });
 	if (ringFix_) gameWrapper->SetTimeout([this](GameWrapper*) { TurnOffOldRingPlugin(); }, 5.f);
@@ -946,9 +946,20 @@ void WorkshopMaps::LoadMap(const MapEntry& map)
 	MarkPlayed(map);
 	beaconOn_ = false;
 	room_.RequestStop();   // and so is its room, or the code would keep working with no game behind it
-	gameWrapper->Execute([this](GameWrapper*) { ++freeRoamGen_; });   // playing solo now, so a hosted game is over
 	const fs::path file = AsUpk(map.file);
 	if (file != map.file) RefreshMaps();
+	const auto boostIt = mapBoost_.find(map.file.string());
+	const int boost = boostIt == mapBoost_.end() ? 0 : boostIt->second;
+	const std::string expect = Lower(file.stem().string());
+	gameWrapper->Execute([this, boost, expect](GameWrapper*) {
+		++freeRoamGen_;   // playing solo now, so a hosted game is over
+		// The boost this map should be played with takes hold once the map is up (see KeepMapBoost).
+		boostNow_ = 0;
+		boostPending_ = boost > 0 ? boost : -1;
+		boostExpect_ = expect;
+		boostFrom_ = Lower(gameWrapper->GetCurrentMap());
+		boostPendingAt_ = std::chrono::steady_clock::now();
+	});
 	if (freeplayMode_)
 	{
 		// Same game mode the real Free Play uses, so the ball and your own free play bindings come with it.
@@ -1892,6 +1903,13 @@ void WorkshopMaps::LoadState()
 		const std::string kind = line.substr(0, tab);
 		const std::string rest = line.substr(tab + 1);
 		if (kind == "fav") favorites_.insert(rest);
+		else if (kind == "boost")
+		{
+			const size_t tab2 = rest.find('\t');
+			if (tab2 == std::string::npos) continue;
+			const int boost = std::atoi(rest.substr(0, tab2).c_str());
+			if (boost == 1 || boost == 2) mapBoost_[rest.substr(tab2 + 1)] = boost;
+		}
 		else if (kind == "crash") dismissedCrash_ = rest;
 		else if (kind == "played")
 		{
@@ -1909,6 +1927,7 @@ void WorkshopMaps::SaveState()
 	std::ofstream out(StateFile(), std::ios::trunc);
 	if (!out) return;
 	for (const std::string& f : favorites_) out << "fav\t" << f << "\n";
+	for (const auto& p : mapBoost_) out << "boost\t" << p.second << "\t" << p.first << "\n";
 	for (const auto& p : lastPlayed_) out << "played\t" << p.second << "\t" << p.first << "\n";
 	if (!dismissedCrash_.empty()) out << "crash\t" << dismissedCrash_ << "\n";
 }
@@ -1993,6 +2012,102 @@ void WorkshopMaps::CheckLastCrash()
 	crashLog_ = newest.filename().string();
 }
 
+// Runs once a frame on the game's own thread.
+void WorkshopMaps::OnGameTick()
+{
+	KeepMapBoost();
+	WatchResets();
+	FixBallRing();
+}
+
+// Some maps only work with normal boost (Eversax Olympics needs the boost pads to matter) and some want
+// unlimited. The game has one boost setting for all of free play, in Settings > Training. This lets each map
+// have its own: the game's setting is left alone, and while that map is up the car's boost is kept the way
+// the map was set to in the list. It lets go again as soon as another map loads. Solo play only.
+void WorkshopMaps::KeepMapBoost()
+{
+	if (boostPending_ < 0 && boostNow_ == 0) return;
+	const std::string map = Lower(gameWrapper->GetCurrentMap());
+	const auto now = std::chrono::steady_clock::now();
+	if (boostPending_ >= 0)
+	{
+		// The map is up once the game reports its name, or failing that any new map a few seconds after asking.
+		const bool arrived = !map.empty() && (map == boostExpect_ || (map != boostFrom_ && now - boostPendingAt_ > std::chrono::seconds(3)));
+		if (arrived && !gameWrapper->GetLocalCar().IsNull())
+		{
+			boostNow_ = boostPending_;
+			boostMap_ = map;
+			boostPending_ = -1;
+			cvarManager->log(std::string("Map boost: keeping ") + (boostNow_ == 1 ? "normal" : "unlimited") + " boost on " + map);
+		}
+		else if (now - boostPendingAt_ > std::chrono::seconds(120))
+			boostPending_ = -1;   // the map never came up
+	}
+	if (boostNow_ == 0) return;
+	if (map != boostMap_)
+	{
+		boostNow_ = 0;   // another map loaded, so the game's own setting is back in charge
+		return;
+	}
+	if (now - boostCheckedAt_ < std::chrono::milliseconds(200)) return;
+	boostCheckedAt_ = now;
+	if (beaconOn_ || gameWrapper->IsInOnlineGame()) return;   // with other players, the host's rules decide
+	CarWrapper car = gameWrapper->GetLocalCar();
+	if (car.IsNull()) return;
+	BoostWrapper boost = car.GetBoostComponent();
+	if (boost.IsNull()) return;
+	// The game switches unlimited boost on for each new car, so this is checked again and again, not once.
+	if (boostNow_ == 1)
+	{
+		if (boost.GetUnlimitedBoostRefCount() > 0) boost.SetUnlimitedBoostRefCount(0);
+		if (boost.GetRechargeRate() > 0.f) boost.SetRechargeRate2(0.f);   // normal boost comes from pads, not from waiting
+	}
+	else if (boost.GetUnlimitedBoostRefCount() <= 0)
+		boost.SetUnlimitedBoost2(1);
+}
+
+// In a hosted game on a map built for one player, one player messing up can send everyone back. Before that
+// can be changed, it has to be known what the map does. So while a game hosted from the plugin is running,
+// this writes a line to the F6 console (and BakkesMod's log) each time a car is moved somewhere in an
+// instant: who, from where, to where. Nothing leaves the PC.
+void WorkshopMaps::WatchResets()
+{
+	if (!beaconOn_)
+	{
+		if (!watchLast_.empty()) watchLast_.clear();
+		return;
+	}
+	ServerWrapper server = gameWrapper->GetGameEventAsServer();
+	if (server.IsNull()) return;
+	const auto now = std::chrono::steady_clock::now();
+	const float gap = std::chrono::duration<float>(now - watchAt_).count();
+	watchAt_ = now;
+	ArrayWrapper<CarWrapper> cars = server.GetCars();
+	std::map<std::string, Vector> seen;
+	for (int i = 0; i < cars.Count() && i < 16; ++i)
+	{
+		CarWrapper car = cars.Get(i);
+		if (car.IsNull()) continue;
+		PriWrapper player = car.GetPRI();
+		if (player.IsNull()) continue;
+		UnrealStringWrapper nameText = player.GetPlayerName();
+		const std::string name = nameText.IsNull() ? "player " + std::to_string(i) : nameText.ToString();
+		const Vector at = car.GetLocation();
+		seen[name] = at;
+		const auto before = watchLast_.find(name);
+		if (before == watchLast_.end() || gap > 0.25f) continue;   // first look, or the game hitched
+		const Vector was = before->second;
+		const float moved = std::sqrt((at.X - was.X) * (at.X - was.X) + (at.Y - was.Y) * (at.Y - was.Y) + (at.Z - was.Z) * (at.Z - was.Z));
+		// The fastest a car can go is about 2300 a second. Further than that plus a wide margin in one look is a teleport.
+		if (moved < 400.f + 3000.f * gap) continue;
+		char text[240];
+		snprintf(text, sizeof(text), "Reset watch: %s was moved %.0f in one frame, from (%.0f, %.0f, %.0f) to (%.0f, %.0f, %.0f)",
+			name.c_str(), moved, was.X, was.Y, was.Z, at.X, at.Y, at.Z);
+		cvarManager->log(text);
+	}
+	watchLast_.swap(seen);
+}
+
 // ---- Ball height ring fix ----
 //
 // On maps where you play on a raised floor, the band inside the game's ring under the ball always looks
@@ -2074,7 +2189,7 @@ void WorkshopMaps::RingNote(int stage, const std::string& text)
 {
 	if (stage == ringStage_) return;
 	ringStage_ = stage;
-	cvarManager->log("Ball ring fix: " + text);
+	if (ringLogged_.insert(stage).second) cvarManager->log("Ball ring fix: " + text);
 	std::lock_guard<std::mutex> lock(mutex_);
 	ringNote_ = text;
 }
@@ -2112,6 +2227,7 @@ void WorkshopMaps::FixBallRing()
 		floorKnown_ = false;
 		ringTraceLooked_ = false;
 		ringStage_ = -1;
+		ringLogged_.clear();
 		std::lock_guard<std::mutex> lock(mutex_);
 		ringSkipMap_ = ringOffMaps_.count(map) > 0;
 		ringNote_.clear();
@@ -3903,6 +4019,7 @@ void WorkshopMaps::RenderBody()
 				confirmDeletePath_.clear();
 				favorites_.erase(key);
 				lastPlayed_.erase(key);
+				mapBoost_.erase(key);
 				SaveState();
 				RefreshMaps();
 			}
@@ -3913,6 +4030,26 @@ void WorkshopMaps::RenderBody()
 			confirmDeletePath_ = key;
 		// Second line: who made it and what kind of map it is, or the file name when the Browse list doesn't know it.
 		ImGui::TextDisabled("%s", (pic ? pic->info : map.file.filename().string()).c_str());
+		// And on the right, the boost this map is played with. Click to step through the three choices.
+		{
+			const auto boostIt = mapBoost_.find(key);
+			const int boost = boostIt == mapBoost_.end() ? 0 : boostIt->second;
+			ImGui::SameLine(ImGui::GetWindowContentRegionWidth() - textX - 195);
+			if (boost) ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
+			const bool stepped = ImGui::SmallButton(boost == 1 ? "Boost: normal" : boost == 2 ? "Boost: unlimited" : "Boost: your setting");
+			if (boost) ImGui::PopStyleColor();
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("The boost this map gets when you hit Play. Click to change it.\n\n"
+					"Your setting: whatever the game is set to in Settings > Training.\n"
+					"Normal: boost runs out and comes from pads. Maps like Eversax Olympics need this.\n"
+					"Unlimited: boost never runs out.\n\n"
+					"Only when you play by yourself. The game's own setting isn't changed.");
+			if (stepped)
+			{
+				if (boost == 2) mapBoost_.erase(key); else mapBoost_[key] = boost + 1;
+				SaveState();
+			}
+		}
 		ImGui::EndGroup();
 		ImGui::Separator();
 		ImGui::PopID();
